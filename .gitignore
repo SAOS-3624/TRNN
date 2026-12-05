@@ -1,0 +1,6 @@
+runs/
+_backup/
+_ref/
+__pycache__/
+*.pyc
+*.log

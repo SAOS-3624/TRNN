@@ -1,0 +1,40 @@
+# TRNN 配置（§6 config.yaml）
+#
+# 硬约束：2n+2k == K（draft 口径）；N、K 都取正偶数（§1 第 4 条）。
+# 换数据族时只改 verify.family，网络结构与代码一行不改（§7.7）。
+
+model:
+  N: 16            # 外部输入维度 in_t
+  K: 8             # 隐状态维度 m_t
+  n: 2             # in 支路取点数（→ 2n 个实数）
+  k: 2             # m  支路取点数（→ 2k 个实数）
+  pack: amp_phase  # amp_phase（草稿：幅值+相位）| re_im（Re/Im，数值更稳）
+  dim_mode: draft  # draft：断言 2n+2k==K；strict：断言 bin_count 之和==K
+  seed: 0
+
+# 取点器（§5）：s0=固定前 n/k 低频；template=§7 学出的固定模板；s1=逐样本自适应（默认禁用）
+selector:
+  kind: s0
+  template_in: null    # kind=template 时填频点模板 JSON（N 支路）
+  template_m: null     # kind=template 时填频点模板 JSON（K 支路）
+
+# A 的满秩约束（§4）
+A:
+  kind: cayley         # cayley | expm | free
+  scale: 0.5
+  sigma0: null         # 硬投影下界 σ0；null=不投影
+  lam_det: 0.0         # L_det = -lam·log|det A|
+  mu_cond: 0.0         # μ·cond(A)
+
+loss:
+  beta: 0.0            # 回溯重构项系数，默认关闭（§4）
+
+verify:
+  family: 窄带三正弦   # 窄带三正弦 | 高斯脉冲包 | 线性扫频
+  sigma_e: 0.0         # 时域白噪声标准差（0 = 干净数据，学模板时不过减）
+  seed: 20261205
+  T: 20                # 序列长度（§8 建议 20）
+  T_trace: 10          # 回溯层数
+  seqs: 6              # 跑几条序列取统计
+  ablations: true      # §8 第 7 项
+  out_dir: runs
