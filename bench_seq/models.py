@@ -260,32 +260,6 @@ class VanillaRNN(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
-class PeriodicReadout(nn.Module):
-    """周期读出：`[sin(πk z), cos(πk z)]`，z = 线性投影。
-
-    为什么需要它：`probe_parity.py` 实测到 `trnn` 的状态里 **`R²(Σb)=1.0000`**
-    （"这一串有几个 1"一毫不差地线性可读），但 parity = Σb mod 2 **不是线性的**，
-    线性读出只能到 0.538，一层 tanh MLP 也只能到 0.596（tanh 有界光滑，做不出周期台阶）。
-
-    `cos(π·z)` 天然就是 `(-1)^z`：只要 z ≈ Σb，它直接给出奇偶。所以**取模应该放在读出端**，
-    而不是往循环里塞非线性（那样会破坏可逆）。
-    """
-
-    def __init__(self, H: int, C: int, rank: int = 16, kmax: int = 2):
-        super().__init__()
-        self.proj = nn.Linear(H, rank)
-        self.ks = list(range(1, kmax + 1))
-        self.out = nn.Linear(rank * 2 * len(self.ks), C)
-
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
-        z = self.proj(h)                                  # (B,T,rank)
-        feats = []
-        for k in self.ks:
-            a = math.pi * k * z
-            feats += [torch.sin(a), torch.cos(a)]
-        return self.out(torch.cat(feats, dim=-1))
-
-
 class GatedRNN(nn.Module):
     """GRU / LSTM，用 torch 内置（比自己手写稳，也是所有人认的强基线）。"""
 
@@ -367,8 +341,7 @@ class TRNNBase(nn.Module):
             self.s = None
         self.Wx = nn.Linear(d, n2 if not free_h else H, bias=False)
         self.b = nn.Parameter(torch.zeros(H))
-        self.out = (PeriodicReadout(H, C, rank=out_periodic)
-                    if out_periodic else Readout(H, C, out_hidden))
+        self.out = Readout(H, C, out_hidden)
 
     # ---- 逐元素单调单射 φ ----
     def _ab(self):
@@ -500,9 +473,9 @@ class TRNN(TRNNBase):
 class TRNNTanh(TRNNBase):
     kind = "trnn_tanh"
 
-    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0)):
+    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0):
         super().__init__(d, H, C, n2=n2, free_h=False, act="tanh", seed=seed,
-                         pm_scale=pm_scale)
+                         pm_scale=pm_scale, out_hidden=out_hidden)
 
 
 class TRNN_Gain(TRNNBase):
@@ -527,19 +500,9 @@ class TRNN_Expm(TRNNBase):
     kind = "trnn_expm"
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), act="none",
-                 out_hidden=0, out_periodic=0):
+                 out_hidden=0):
         super().__init__(d, H, C, n2=n2, free_h=False, act=act, seed=seed,
-                         pm_scale=pm_scale, orth_param="expm", out_hidden=out_hidden,
-                         out_periodic=out_periodic)
-
-
-class TRNN_Periodic(TRNN_Expm):
-    """**纯线性循环 + 周期读出**：循环一字不动（可逆保住），只把"取模"放到读出端。"""
-    kind = "trnn_per"
-
-    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), rank=16):
-        super().__init__(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
-                         out_hidden=0, out_periodic=rank)
+                         pm_scale=pm_scale, orth_param="expm", out_hidden=out_hidden)
 
 
 class TRNN_Iso(TRNNBase):
@@ -547,19 +510,20 @@ class TRNN_Iso(TRNNBase):
     kind = "trnn_iso"
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0),
-                 iso_sq=False, iso_R=4.0):
+                 iso_sq=False, iso_R=4.0, out_hidden=0):
         super().__init__(d, H, C, n2=n2, free_h=False, act="iso", seed=seed,
                          pm_scale=pm_scale, orth_param="expm",
-                         iso_sq=iso_sq, iso_R=iso_R)
+                         iso_sq=iso_sq, iso_R=iso_R, out_hidden=out_hidden)
 
 
 class TRNN_Iso2(TRNN_Iso):
     """同上，但**带平方项**（c 被夹在 a/(4R) 以内 ⇒ 导数仍有下界）。"""
     kind = "trnn_iso2"
 
-    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), iso_R=4.0):
+    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), iso_R=4.0,
+                 out_hidden=0):
         super().__init__(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
-                         iso_sq=True, iso_R=iso_R)
+                         iso_sq=True, iso_R=iso_R, out_hidden=out_hidden)
 
 
 class TRNN_DR(TRNNBase):
@@ -577,8 +541,9 @@ class OrthRNN(TRNNBase):
     """消融：只留「正交」，去掉「低通投影」。用来分离 TRNN 的两半。"""
     kind = "orth"
 
-    def __init__(self, d, H, C, *, n2=8, seed=0):
-        super().__init__(d, H, C, n2=n2, free_h=True, act="tanh", seed=seed)
+    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0):
+        super().__init__(d, H, C, n2=n2, free_h=True, act="tanh", seed=seed,
+                         pm_scale=pm_scale, out_hidden=out_hidden)
 
 
 # --------------------------------------------------------------------------- #
@@ -600,8 +565,6 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
         return TRNNTanh(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_dr":
         return TRNN_DR(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, dr_lam=dr_lam)
-    if kind == "trnn_per":
-        return TRNN_Periodic(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale)
     if kind == "trnn_iso":
         return TRNN_Iso(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_iso2":
@@ -622,4 +585,4 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
 
 ALL_MODELS = ["rnn", "gru", "lstm", "orth", "trnn", "trnn_tanh",
               "trnn_dr", "trnn_dr_tanh", "trnn_expm", "trnn_expm_tanh",
-              "trnn_gain", "orth_gain", "trnn_iso", "trnn_iso2", "trnn_per"]
+              "trnn_gain", "orth_gain", "trnn_iso", "trnn_iso2"]
