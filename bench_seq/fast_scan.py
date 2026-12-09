@@ -219,3 +219,91 @@ def clear_zcache() -> None:
     _ZCACHE.clear()
     _ZSEEN.clear()
     _ZFAILED.clear()
+
+# --------------------------------------------------------------------------- #
+# 3. 通用「逐步循环 → CUDA graph」：给门控 / liquid 版的 Z 用
+# --------------------------------------------------------------------------- #
+def _generic_eager(step_fn, pres, z0):
+    """逐步实现（也是抓图时录下来的那一串 kernel）。`pres` 是若干 `(B,T,d)`。"""
+    zs = []
+    z = z0
+    T = pres[0].shape[1]
+    for t in range(T):
+        z = step_fn(z, *[p[:, t] for p in pres])
+        zs.append(z)
+    return torch.stack(zs, 1)
+
+
+class _GenericGraph:
+    """一种 `(pres shapes, q)` 组合对应的一张图。"""
+
+    def __init__(self, step_fn, pres, z0, training: bool):
+        self.step_fn = step_fn
+        self.training = training
+        if training:
+            self.pres = [p.detach().clone().requires_grad_(True) for p in pres]
+            self.z0 = z0.detach().clone().requires_grad_(True)
+            self.call = torch.cuda.make_graphed_callables(
+                lambda *a: _generic_eager(step_fn, a[1:], a[0]), (self.z0, *self.pres))
+        else:
+            self.pres = [p.detach().clone() for p in pres]
+            self.z0 = z0.detach().clone()
+            for _ in range(3):
+                _generic_eager(step_fn, self.pres, self.z0)
+            torch.cuda.synchronize()
+            self.g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.g):
+                self.out = _generic_eager(step_fn, self.pres, self.z0)
+
+    def run(self, pres, z0):
+        if self.training:
+            return self.call(z0, *pres)
+        for dst, src in zip(self.pres, pres):
+            dst.copy_(src)
+        self.z0.copy_(z0)
+        self.g.replay()
+        return self.out
+
+
+_GEN_CACHE: dict = {}
+_GEN_SEEN: dict = {}
+_GEN_FAILED: set = set()
+_GEN_MIN_HITS = 3
+_GEN_MAX = 24
+
+
+def graph_scan(step_fn, pres, z0, tag: str = "z"):
+    """把 `for t in range(T): z = step_fn(z, *pres[:][:,t])` 整段抓成一张 CUDA graph。
+
+    为什么需要：门控 / liquid 版的 Z 在 240 帧上有 **240 次 python 循环 + 2~4 个 kernel**，
+    实测 **116.7 ms**（整个 forward 127.9 ms，记忆环只占 2.9 ms），纯 launch-bound。
+    旧 Z（`z_scan`）就是因为抓了图才只要 42 ms/step；门控版第一版没抓 ⇒ 慢 9 倍。
+
+    与 `z_scan` 同一套策略：同形状第 `_GEN_MIN_HITS` 次出现才抓、上限 `_GEN_MAX`、
+    抓图失败自动退回 eager（**结果永远正确，只是慢一点**）。
+    """
+    if not FAST or not z0.is_cuda:
+        return _generic_eager(step_fn, pres, z0)
+    key = (tag, z0.shape, tuple(p.shape for p in pres), z0.dtype,
+           z0.device.index, torch.is_grad_enabled())
+    g = _GEN_CACHE.get(key)
+    if g is None:
+        if key in _GEN_FAILED:
+            return _generic_eager(step_fn, pres, z0)
+        n = _GEN_SEEN.get(key, 0) + 1
+        _GEN_SEEN[key] = n
+        if n < _GEN_MIN_HITS or len(_GEN_CACHE) >= _GEN_MAX:
+            return _generic_eager(step_fn, pres, z0)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                g = _GenericGraph(step_fn, pres, z0, training=torch.is_grad_enabled())
+            _GEN_CACHE[key] = g
+        except Exception:                          # noqa: BLE001  抓图失败 ⇒ 退回 eager
+            _GEN_FAILED.add(key)
+            return _generic_eager(step_fn, pres, z0)
+    return g.run(pres, z0)
+
+
+def clear_gencache() -> None:
+    _GEN_CACHE.clear(); _GEN_SEEN.clear(); _GEN_FAILED.clear()

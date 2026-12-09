@@ -144,7 +144,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
-from fast_scan import FAST as _FAST, linear_scan, z_scan
+from fast_scan import FAST as _FAST, graph_scan, linear_scan, z_scan
 from ring import MemoryRing
 
 
@@ -632,16 +632,41 @@ class TRNN_Calc(TRNNBase):
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
                  z_q: int = 16, iso_sq=False, iso_R=4.0, use_phi: bool = False,
-                 bidir: bool = False):
+                 bidir: bool = False, ring_mode: str = "trnn"):
         super().__init__(d, H, C, n2=n2, free_h=False,
                          act=("iso" if use_phi else "none"), seed=seed,
                          pm_scale=pm_scale, orth_param="expm", iso_sq=iso_sq,
                          iso_R=iso_R, out_hidden=out_hidden)
         self.z_q = int(z_q)
         self.bidir = bool(bidir)
+        # ---- 记忆环消融开关（2026-12-09）----
+        #   "trnn"        手稿原样：W_h = A[:, :2k]·Pm（正交 × 固定取点）
+        #   "no_rec"      去掉状态反馈：m_t = A[:, 2k:]·I_t + b（环只剩输入通路）
+        #   "free_orth"   取点可学：Pm 换成可学行正交投影（同形状，测「固定取点」值不值）
+        #   "free_linear" 去正交：W_h 直接是一个可学 K×K（测「正交」值不值）
+        self.ring_mode = ring_mode
+        if ring_mode == "free_orth":
+            g = torch.Generator().manual_seed(seed + 991)
+            Q, _ = torch.linalg.qr(torch.randn(H, H, generator=g))
+            self.Pm_learn = nn.Parameter(Q[:, : self.k * 2].T.contiguous())
+        if ring_mode == "free_linear":
+            self.Wh_free = nn.Parameter(torch.eye(H) * 0.9)
         self.Whz = nn.Linear(self.z_q, self.z_q, bias=False)   # Z 自己的循环（与 VanillaRNN 同款初始化）
         self.Wsh = nn.Linear(H, self.z_q, bias=True)           # Z ← 记忆环状态（含 M_{t-1} 与 Ī_t）
         self.out = Readout((H + self.z_q) * (2 if self.bidir else 1), C, out_hidden)
+
+    def ring_matrix(self, A=None) -> torch.Tensor:
+        """`(K,K)` 状态转移矩阵 —— 消融就换这一个东西。"""
+        A = self.A_() if A is None else A
+        if self.ring_mode == "trnn":
+            return A[:, : self.k * 2] @ self.Pm
+        if self.ring_mode == "no_rec":
+            return torch.zeros_like(A)                  # 无状态反馈
+        if self.ring_mode == "free_orth":
+            return A[:, : self.k * 2] @ self.Pm_learn
+        if self.ring_mode == "free_linear":
+            return self.Wh_free
+        raise ValueError(self.ring_mode)
 
     def _hid(self, v):
         """记忆环的激活：`act='none'` 时就是恒等（纯线性，可精确倒带）。"""
@@ -660,7 +685,7 @@ class TRNN_Calc(TRNNBase):
         # 两者都只改"怎么算"，不改"算什么"。
         if A is None:
             A = self.A_()
-        h = linear_scan(A[:, : self.k * 2] @ self.Pm, xs)          # (B,T,K)
+        h = linear_scan(self.ring_matrix(A), xs)                    # (B,T,K)
         pre = h @ self.Wsh.weight.T.contiguous()                   # (B,T,q)，bias 留在 Z 循环里
         z = z_scan(pre, self.Whz.weight.T.contiguous(), self.Wsh.bias)
         return torch.cat([h, z], -1)
@@ -672,7 +697,7 @@ class TRNN_Calc(TRNNBase):
         z = torch.zeros(B, self.z_q, device=xs.device)
         if A is None:
             A = self.A_()
-        WhT = (A[:, : self.k * 2] @ self.Pm).T.contiguous()
+        WhT = self.ring_matrix(A).T.contiguous()
         WhzT = self.Whz.weight.T.contiguous()
         WshT = self.Wsh.weight.T.contiguous()
         bz = self.Wsh.bias
@@ -757,9 +782,125 @@ class TRNN_Calc32(TRNN_Calc):
     kind = "trnn_calc32"
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
-                 iso_sq=False, iso_R=4.0, bidir: bool = False):
+                 iso_sq=False, iso_R=4.0, bidir: bool = False, ring_mode: str = "trnn"):
         super().__init__(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden,
-                         z_q=32, iso_sq=iso_sq, iso_R=iso_R, bidir=bidir)
+                         z_q=32, iso_sq=iso_sq, iso_R=iso_R, bidir=bidir,
+                         ring_mode=ring_mode)
+
+
+def _liquid_step(z, tau, cand):
+    """`z_t = a·z_{t-1} + (1−a)·cand`，`a = exp(−1/τ)`。（图抓取要求纯张量运算）"""
+    a = torch.exp(-1.0 / tau)
+    return a * z + (1.0 - a) * cand
+
+
+def _gate_step_factory(WhzT, WgZT, q):
+    """返回门控单步函数（把权重闭包进去，图抓取只认张量入参）。"""
+    def step(z, gm, cand):
+        g = torch.sigmoid(gm + z @ WgZT)
+        return (1.0 - g) * z + g * cand
+    return step
+
+
+class TRNN_CalcGate(TRNN_Calc):
+    """记忆环**一行不改**，只把计算支路 Z 换成**门控**版本。
+
+    ## 旧 Z vs 门控 Z
+
+        旧（`trnn_calc32`）:  z_t = tanh( W_hz·z_{t-1} + W_sh·m_t )      ← 整体覆盖
+        新（本档）:          g_t = σ( W_g·[m_t ; z_{t-1}] )              ← **写入门**
+                            z_t = (1−g_t)·z_{t-1} + g_t·tanh( W_hz·z_{t-1} + W_sh·m_t )
+
+    为什么门可能有用：旧 Z 每步都被**整体覆盖**，慢变化的信息只能靠 `W_hz` 学出来，
+    而 `W_hz` 与输入无关（时不变）。门让"这一步要不要更新"**由输入决定** ——
+    这正是 CfC/LNN 比普通 RNN 强的那部分结构（liquid time-constant）。
+    纪录片（慢、切点稀疏）与快剪（快、切点密集）可以用同一个模型、不同的门开合度。
+
+    ## 为什么这不会破坏可逆性
+
+    记忆环只读 `in⃗`，**不回读 Z**。`g_t` 只出现在 Z 自己的更新里 ⇒ 倒带记忆环
+    完全不需要 Z，也不需要门。这条边界（环单向、Z 可丢）与 `trnn_calc` 完全一致。
+
+    ## 门也能吃"液体时间常数"
+
+    `liquid=True` 时门写成 CfC 那族的**闭式解**形状（`A = e^{−Δt/τ}`，`τ` 由输入给）：
+
+        τ_t = softplus(W_τ·m_t)              ← 这条素材这一步的"时间常数"
+        a_t = exp(−1/τ_t)                    ← 保留比例（Δt=1 步）
+        z_t = a_t·z_{t-1} + (1−a_t)·tanh(W_sh·m_t)
+
+    与门控版的区别：门控是**两个独立通路竞争**，liquid 是**一个连续衰减率**。
+    两者都只动 Z。
+    """
+
+    kind = "trnn_calc_gate"
+
+    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
+                 z_q: int = 32, bidir: bool = False, liquid: bool = False):
+        super().__init__(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                         out_hidden=out_hidden, z_q=z_q, bidir=bidir)
+        self.liquid = bool(liquid)
+        if self.liquid:
+            self.Wtau = nn.Linear(H, self.z_q, bias=True)      # 时间常数只读 m_t
+        else:
+            self.Wg = nn.Linear(H + self.z_q, self.z_q, bias=True)
+
+    def _zstep(self, m, z):
+        """一步 Z 更新（门控 / liquid 二选一）。`m (B,K)`、`z (B,q)` → 新 z。"""
+        if self.liquid:
+            tau = torch.nn.functional.softplus(self.Wtau(m)) + 1e-3    # (B,q) > 0
+            a = torch.exp(-1.0 / tau)                                   # 保留比例 ∈(0,1)
+            cand = torch.tanh(self.Wsh(m))
+            return a * z + (1.0 - a) * cand
+        g = torch.sigmoid(self.Wg(torch.cat([m, z], -1)))
+        cand = torch.tanh(self.Whz(z) + self.Wsh(m))
+        return (1.0 - g) * z + g * cand
+
+    def _pass(self, xs, A=None):
+        """🔴 **必须绕开快路径**。
+
+        父类 `_pass` 在 `_FAST` 且无激活时会走 `fast_scan.z_scan`，而 `z_scan` 里写死了
+        旧 Z 的公式（`tanh(addmm(bz, z, WhzT) + pre)`）。第一版没覆盖 `_pass`，
+        于是 `_zstep`（门控 / liquid）从来没被调用 —— 实测四档模型的数字与
+        `trnn_calc32` **一模一样**（96.67/76.10、96.62/72.67），就是这条导致的。
+
+        记忆环仍然走 `linear_scan`（闭式扫描，一行没改），**只有 Z 逐步**。
+        """
+        if not _FAST or self.act_name != "none":
+            return self._pass_ref(xs, A)
+        if A is None:
+            A = self.A_()
+        h = linear_scan(A[:, : self.k * 2] @ self.Pm, xs)      # 记忆环（与父类逐位相同）
+        z0 = torch.zeros(xs.shape[0], self.z_q, device=xs.device, dtype=xs.dtype)
+        if self.liquid:
+            # liquid：每步只读 m ⇒ 预先把 τ 和候选算成两条 (B,T,q)，循环里只剩逐点运算
+            pres = (torch.nn.functional.softplus(self.Wtau(h)) + 1e-3,
+                    torch.tanh(self.Wsh(h)))
+            step = _liquid_step
+        else:
+            # 门控：g 依赖 [m ; z] ⇒ m 那一半预先算好，z 那一半在循环里
+            K = h.shape[-1]
+            pres = (torch.nn.functional.linear(h, self.Wg.weight[:, :K], self.Wg.bias),
+                    torch.tanh(self.Wsh(h)))
+            step = _gate_step_factory(self.Whz.weight.T.contiguous(),
+                                      self.Wg.weight[:, K:].T.contiguous(), self.z_q)
+        z = graph_scan(step, pres, z0, tag=("liq" if self.liquid else "gate"))
+        return torch.cat([h, z], -1)
+
+    def _pass_ref(self, xs, A=None):
+        """逐步实现（形状与父类逐位一致，只把 Z 的更新换成 `_zstep`）。"""
+        B = xs.shape[0]
+        h = torch.zeros(B, self.H, device=xs.device)
+        z = torch.zeros(B, self.z_q, device=xs.device)
+        if A is None:
+            A = self.A_()
+        WhT = (A[:, : self.k * 2] @ self.Pm).T.contiguous()
+        hs = []
+        for xt in xs.unbind(1):
+            h = self._hid(torch.addmm(xt, h, WhT))       # 记忆环（线性、可逆，一行未改）
+            z = self._zstep(h, z)                        # 计算支路：门控 / liquid
+            hs.append(torch.cat([h, z], -1))
+        return torch.stack(hs, 1)
 
 
 class TRNN_DualPhase(TRNN_Dual):
@@ -900,6 +1041,27 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
         return BiGated(d, H, C, kind="lstm", seed=seed, out_hidden=out_hidden)
     if kind == "bi_gru":
         return BiGated(d, H, C, kind="gru", seed=seed, out_hidden=out_hidden)
+    if kind == "trnn_calc32_abl_norec":
+        return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                           out_hidden=out_hidden, ring_mode="no_rec")
+    if kind == "trnn_calc32_abl_freepm":
+        return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                           out_hidden=out_hidden, ring_mode="free_orth")
+    if kind == "trnn_calc32_abl_freelin":
+        return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                           out_hidden=out_hidden, ring_mode="free_linear")
+    if kind == "trnn_calc_gate":
+        return TRNN_CalcGate(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                             out_hidden=out_hidden, z_q=32)
+    if kind == "trnn_calc_gate_liq":
+        return TRNN_CalcGate(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                             out_hidden=out_hidden, z_q=32, liquid=True)
+    if kind == "trnn_calc_gate_bi":
+        return TRNN_CalcGate(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                             out_hidden=out_hidden, z_q=32, bidir=True)
+    if kind == "trnn_calc_gate_liq_bi":
+        return TRNN_CalcGate(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                             out_hidden=out_hidden, z_q=32, liquid=True, bidir=True)
     if kind == "trnn_calc32_bi":
         return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
                            out_hidden=out_hidden, bidir=True)
@@ -928,4 +1090,8 @@ ALL_MODELS = ["rnn", "gru", "lstm", "orth", "trnn", "trnn_tanh",
               "trnn_dr", "trnn_dr_tanh", "trnn_expm", "trnn_expm_tanh",
               "trnn_gain", "orth_gain", "trnn_iso", "trnn_iso2",
               "trnn_dual", "trnn_dual_phase", "trnn_calc", "trnn_calc_g", "trnn_calc32", "trnn_calc64",
-              "cfc", "cfc16", "cfc64", "bi_lstm", "bi_gru", "trnn_calc32_bi"]
+              "cfc", "cfc16", "cfc64", "bi_lstm", "bi_gru", "trnn_calc32_bi",
+              "trnn_calc_gate", "trnn_calc_gate_liq", "trnn_calc_gate_bi",
+              "trnn_calc_gate_liq_bi",
+              "trnn_calc32_abl_norec", "trnn_calc32_abl_freepm",
+              "trnn_calc32_abl_freelin"]
