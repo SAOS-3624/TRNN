@@ -19,14 +19,14 @@ JSONLS = sorted((HERE / "runs").glob("results*.jsonl"))
 DOC = HERE.parent / "docs" / "TRNN-vs-RNN-实验-20261205.md"
 
 METRIC = {"echo": ("r2_tail", "R²(后64步)"), "parity": ("acc", "准确率"),
-          "sine": ("r2_tail", "R²(后半段)"), "cuts": ("f1", "F1*"),
+          "sine": ("r2_tail", "R²(后半段)"),
           "copy": ("acc_seq", "序列准确率"), "adding": ("skill", "skill")}
 ORDER = ["rnn", "gru", "lstm", "orth", "trnn", "trnn_tanh",
          "trnn_dr", "trnn_dr_tanh"]
 NICE = {"rnn": "RNN(tanh)", "gru": "GRU", "lstm": "LSTM", "orth": "OrthRNN",
         "trnn": "TRNN(正交)", "trnn_tanh": "TRNN+tanh",
         "trnn_dr": "**TRNN(D·R)**", "trnn_dr_tanh": "TRNN(D·R)+tanh"}
-LABEL = {"echo": "echo", "parity": "rparity", "sine": "sine", "cuts": "cuts"}
+LABEL = {"echo": "echo", "parity": "rparity", "sine": "sine"}
 
 
 def load():
@@ -75,7 +75,7 @@ def build(rows):
         extra = ""
         if task == "echo":
             extra = f"（k={ECHO_K.get(T, '?')}）"
-        elif task in ("parity", "sine", "cuts"):
+        elif task in ("parity", "sine"):
             extra = f"（T={T}）"
         out.append(f"\n### {LABEL[task]}{extra}  ·  H={any_r['H']} 2n={any_r['n2']} "
                    f"steps={any_r['steps']} lr={any_r['lr']:g}\n")
@@ -96,7 +96,7 @@ def build(rows):
             for m in models_present:
                 rs = models[m]
                 out.append(f"| {NICE[m]} | {cell(rs, 'mse')} | {cell(rs, 'r2')} |")
-        if task == "cuts":
+        if False:  # cuts 已随 storyboard 专用件移出本仓库
             out.append("")
             out.append("| 模型 | AUC | AP | P* | R* |")
             out.append("|---|---|---|---|---|")

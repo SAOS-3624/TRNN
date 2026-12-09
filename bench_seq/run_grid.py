@@ -39,13 +39,12 @@ TASKS = [
     ("echo",    128,   64,  8,  1500,  3e-3,  128),   # k=64
     ("parity",   32,   64,  8,  1500,  3e-3,  128),
     ("sine",    128,   64,  8,  1200,  3e-3,   64),
-    ("cuts",    240,   64,  8,   600,  1e-3,   32),
 ]
 #: echo 的延迟 k（T = k + 64，保证有 64 步可学的稳态）
 ECHO_K = {72: 8, 96: 32, 128: 64}
 SEEDS = [0, 1, 2]
 #: 每个任务的主指标（越大越好）
-METRIC = {"echo": "r2_tail", "parity": "acc", "sine": "r2_tail", "cuts": "f1",
+METRIC = {"echo": "r2_tail", "parity": "acc", "sine": "r2_tail",
           "copy": "acc_seq", "adding": "skill"}
 
 
@@ -91,7 +90,7 @@ def run_cell(task, T, H, n2, steps, lr, batch, kind, seed):
     elif task in ("copy", "adding", "sine", "parity"):
         kw["T"] = T
     r = run_one(task, kind, H=H, n2=n2, lr=lr, steps=steps, batch=batch,
-                seed=seed, task_kw=kw, eval_n=(256 if task != "cuts" else 0))
+                seed=seed, task_kw=kw, eval_n=256)
     r["T"] = T
     return r
 

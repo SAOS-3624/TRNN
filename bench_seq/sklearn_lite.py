@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """sklearn_lite.py —— 三个阈值无关/半相关的指标。**不引 sklearn**（项目铁律：零多余依赖）。
 
-`auc` / `ap` 与 `trnn/storyboard/metrics.py` 同一套定义（那里已经和 JS 的 `metrics.mjs` 对拍过）。
+`auc` / `ap` 用的是与常见实现一致的定义（排序统计，不依赖概率标定）。
 `best_f1` 是在阈值网格上取最大 F1 —— 衡量"排序头部能到多少"，不受概率绝对标定影响。
 """
 from __future__ import annotations

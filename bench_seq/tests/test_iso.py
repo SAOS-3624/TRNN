@@ -24,9 +24,26 @@ for p in (ROOT,):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+import models as _models  # noqa: E402
 from models import build  # noqa: E402
 
 D, H, C, N2 = 12, 64, 1, 8
+
+
+class slow_path:
+    """在逐步实现下跑一段。
+
+    `fast_scan.py` 的闭式扫描是**等价变换但舍入顺序不同**（实测 6e-7），所以凡是断言
+    "逐位一致"的门必须在逐步实现下跑；快路径本身由 `TestFastPath` 单独对拍。
+    """
+
+    def __enter__(self):
+        self.old = _models._FAST
+        _models._FAST = False
+        return self
+
+    def __exit__(self, *a):
+        _models._FAST = self.old
 
 
 def reset():
@@ -38,11 +55,12 @@ class TestIdentityInit(unittest.TestCase):
 
     def test_bit_identical_to_linear(self):
         x = torch.randn(4, 23, D)
-        reset()
-        a = build("trnn_expm", D, H, C, seed=3, n2=N2)       # 纯线性，expm
-        reset()
-        b = build("trnn_iso", D, H, C, seed=3, n2=N2)         # 加 φ
-        err = float((a(x)[0] - b(x)[0]).abs().max())
+        with slow_path():                                     # 逐位断言 ⇒ 必须逐步实现
+            reset()
+            a = build("trnn_expm", D, H, C, seed=3, n2=N2)   # 纯线性，expm
+            reset()
+            b = build("trnn_iso", D, H, C, seed=3, n2=N2)     # 加 φ
+            err = float((a(x)[0] - b(x)[0]).abs().max())
         self.assertEqual(err, 0.0, msg=f"初值不逐位一致：{err:.3e}")
 
     def test_phi_is_identity(self):
@@ -129,3 +147,18 @@ class TestInvertible(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestFastPath(unittest.TestCase):
+    """快路径（`fast_scan.py`）必须和逐步实现**等价**：只差浮点，不差语义。"""
+
+    def test_fast_matches_slow(self):
+        for kind in ("trnn", "trnn_calc32"):
+            reset()
+            m = build(kind, D, H, C, seed=0, n2=N2)
+            x = torch.randn(2, 240, D)
+            with slow_path():
+                slow = m(x)[0]
+            fast = m(x)[0]
+            err = float((slow - fast).abs().max())
+            self.assertLess(err, 1e-5, msg=f"{kind}: 快慢路径差 {err:.3e}（> 1e-5）")

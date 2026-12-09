@@ -12,7 +12,6 @@
 | `sine` | 本文档自定（TRNN 原本的验证族） | **多频振荡外推** | **强**。正交 A 的极点天然在单位圆上 |
 | `parity` | 经典（Minsky-Papert 以来） | **非线性状态跟踪**：整段比特的异或 | **弱**。线性核做不了异或 |
 | `smnist` | Le et al. 2015 | **逐像素读图的分类** | 中。784 步，靠读出非线性（**本轮没跑，见文档**）|
-| `cuts` | 本项目真实数据（`.feat`） | **真实视频切点** | 待测 |
 
 前四个是合成/公开数据，第五个是真实任务。**"预期"这一列是实验前写下的**，
 跑完对不上就照实写 —— 那才是这套对比的价值。
@@ -27,8 +26,6 @@ from typing import Tuple
 
 import numpy as np
 import torch
-
-CACHE = Path("D:/deepseek/3-Life/dsh-video-storyboard/bench/eval/probe/cache")
 
 
 # --------------------------------------------------------------------------- #
@@ -206,68 +203,6 @@ class SMNIST:
 
 
 # --------------------------------------------------------------------------- #
-# 5. cuts：真实视频切点（复用 P0 已经抽好的 .feat，零解码）
-# --------------------------------------------------------------------------- #
-class Cuts:
-    """逐帧二分类。**输入只用 12 个活维**（去掉 dt / age，与现役模型一致）。"""
-
-    d, C = 14, 1
-    LIVE = [i for i in range(14) if i not in (12, 13)]
-
-    def __init__(self, cache: Path = CACHE, sets=("bbc",), holdout=2, seed: int = 0):
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storyboard"))
-        from feat_io import read_feat
-
-        files = []
-        for s in sets:
-            files += sorted((Path(cache) / s).glob("*.feat"))
-        cases = [read_feat(p) for p in files]
-        g = np.random.default_rng(seed)
-        idx = g.permutation(len(cases))
-        self.test_ids = {cases[i].id for i in idx[:holdout]}
-        tr = [cases[i] for i in idx[holdout:]]
-        te = [cases[i] for i in idx[:holdout]]
-
-        allx = np.concatenate([c.X[:, self.LIVE] for c in tr], 0)
-        self.mu = allx.mean(0)
-        self.sd = np.maximum(allx.std(0), 1e-6)
-        self.train = [(self._x(c), torch.from_numpy(c.y.astype(np.int64))) for c in tr]
-        self.test = [(self._x(c), torch.from_numpy(c.y.astype(np.int64))) for c in te]
-
-    def _x(self, c) -> torch.Tensor:
-        x = ((c.X[:, self.LIVE] - self.mu) / self.sd).clip(-8, 8)
-        return torch.from_numpy(x.astype(np.float32))
-
-    def batch(self, n: int, train: bool = True, g: torch.Generator | None = None):
-        """切成 240 帧的小段（与现役 CfC 的 seg 同长），段内保持时间连续。
-
-        ⚠️ 参数顺序必须与 `copy/adding/sine/echo` 的 `gen_batch(n, train, g)` 一致 ——
-        一开始写成 `(train, n, gen)`，调用方按位置传 `n` 就撞成 `multiple values for 'train'`。
-        """
-        gen = g if g is not None else torch.Generator().manual_seed(17)
-        data = self.train if train else self.test
-        seg = 240
-        xs, ys = [], []
-        for _ in range(n):
-            c, y = data[int(torch.randint(0, len(data), (1,), generator=gen))]
-            if c.shape[0] <= seg:
-                xs.append(c)
-                ys.append(y)
-                continue
-            s = int(torch.randint(0, c.shape[0] - seg, (1,), generator=gen))
-            xs.append(c[s: s + seg])
-            ys.append(y[s: s + seg])
-        L = max(a.shape[0] for a in xs)
-        X = torch.zeros(len(xs), L, self.d - 2)
-        Y = torch.full((len(xs), L), -100, dtype=torch.long)
-        for i, (a, b) in enumerate(zip(xs, ys)):
-            X[i, : a.shape[0]] = a
-            Y[i, : b.shape[0]] = b
-        return X, Y
-
-
-# --------------------------------------------------------------------------- #
 def make(name: str, batch: int = 0, **kw):
     """统一入口：(task_obj, x_batch_fn, meta)。"""
     if name == "copy":
@@ -315,7 +250,4 @@ def make(name: str, batch: int = 0, **kw):
     if name in ("smnist", "pmnist"):
         ds = SMNIST(**(kw or {}), permute=(name == "pmnist"))
         return ds, ds.batch, {"d": 1, "C": 10, "steps": 784, "loss": "ce_cls", "y_offset": 0}
-    if name == "cuts":
-        ds = Cuts(**(kw or {}))
-        return ds, ds.batch, {"d": 12, "C": 1, "steps": 240, "loss": "ce_seg", "y_offset": 0}
     raise ValueError(name)
