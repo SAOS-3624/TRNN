@@ -139,8 +139,16 @@ class MemoryRing:
             # 这条支路不用低通投影。原来无条件先取 `Pm_t()`，free_h 时白算一次
             # （pick="learned" 还要跑 cos/sin + QR），结果却被丢掉。
             return RingPlan(A=A, Wh=A, W=Wx.weight.T, b=b, k=self.k)
-        Pm = self.owner.Pm_t()
-        Wh = A[:, : 2 * self.k] @ Pm
+        # 🔴 统一走模型自己的 `ring_matrix()`（2026-12-11 修）：
+        #   原来这里自己算 `A[:, :2k] @ Pm_t()`，**绕过了**消融开关、记忆层放大、谱范数安全阀
+        #   —— 走 plan() 的档（TRNN_CalcG 门控 / TRNN_Dual 等）里这些开关全是摆设
+        #   （实测：门控档开了 mem_gain，训练后 g 仍是 1.000）。
+        # 只有 TRNN_Calc 家族有 `ring_matrix`（消融开关 / 放大 / 安全阀都在那儿）；
+        # 其余档（TRNN / TRNNTanh / TRNN_DR …）沿用原算法，别把它们的环改坏。
+        if hasattr(self.owner, "ring_matrix"):
+            Wh = self.owner.ring_matrix(A)
+        else:
+            Wh = A[:, : 2 * self.k] @ self.owner.Pm_t()
         W = Wx.weight.T @ A[:, 2 * self.k:].T
         return RingPlan(A=A, Wh=Wh, W=W, b=b, k=self.k)
 

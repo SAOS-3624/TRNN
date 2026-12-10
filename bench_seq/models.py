@@ -377,17 +377,9 @@ class TRNNBase(nn.Module):
         #   为什么需要它：正交时 `‖Pm A‖_F² = 2k` ⇒ R² + (2n/2k)G² = 1（记忆与输入抢能量，
         #   见 docs §9.2）。放开正交，两件事才有可能同时变大；RNN 训练后谱范数能到 4.0
         #   就是靠这个（docs §9.1）。
-        if orth_param not in ("cayley", "expm", "expm_free", "scaled"):
+        if orth_param not in ("cayley", "expm"):
             raise ValueError(orth_param)
         self.orth_param = orth_param
-        # 有界放大：`A = e^s · R`（R 正交、s 被 tanh 夹住）。**两个可逆矩阵相乘 ⇒ 仍可逆**。
-        # 为什么不是 `expm(一般方阵)`：那个会溢出（见 A_() 里 expm_free 的反例）。
-        if orth_param == "scaled":
-            self.amp_raw = nn.Parameter(torch.zeros(()))        # s = amp_max·tanh(raw)，初值 0
-            self.amp_max = 0.30          # 放大上限 e^0.3 ≈ 1.35 倍/步
-        else:
-            self.amp_raw = None
-
         # 可学标量增益：`h = tanh( g · (Wx x + W_h h) )`，g = exp(log_gain)，初值 g=1。
         # 为什么需要它：正交 ⇒ 不能放大 ⇒ tanh 永远进不了饱和区 ⇒ 做不出"双稳态锁存器"
         # （parity 要的就是锁存）。给一个自由增益，模型自己决定要不要放大。
@@ -430,16 +422,6 @@ class TRNNBase(nn.Module):
         else:
             self.register_buffer("Pin", torch.zeros(0), persistent=False)
         _P0 = random_skew(H, seed=seed)
-        if orth_param == "expm_free":
-            # 🔴 `random_skew` 返回的是**上三角**（triu(U−Uᵀ)），不是反对称；
-            # 直接 expm 会得到 ‖A‖≈300 的矩阵。这里先差成真正的反对称 ⇒
-            # `expm(P0)` 正交，等于**从正交解出发**，训练再自由漂向"可放大"。
-            _P0 = _P0 - _P0.T
-        # ---- A 的参数化：正交只用到 P 的**反对称部分**（`W = P − Pᵀ`）----
-        # 所以 n×n 的 `P` 里有一半（对称部分）梯度恒为 0（实测 0.000e+00）—— 纯浪费。
-        # `skew_param=True` 时只存上三角 `H(H−1)/2` 个参数，W 现搭；
-        # 省下的 `H(H+1)/2` 个槽位可以给 Z / 读出。
-        # ⚠️ 换参数化会改 state_dict（多 `P_tri`，`P` 变成 buffer）⇒ 旧 checkpoint 要 strict=False。
         self.skew_param = bool(skew_param) and orth_param in ("cayley", "expm")
         if self.skew_param:
             _ii, _jj = torch.triu_indices(H, H, offset=1)
@@ -558,17 +540,6 @@ class TRNNBase(nn.Module):
         if self.orth_param == "cayley":
             I = torch.eye(W.shape[0], dtype=W.dtype, device=W.device)
             R = torch.linalg.solve(I + W, I - W)                     # Cayley（W 反对称 ⇒ 正交）
-        elif self.orth_param == "scaled":                     # e^s·R：有界放大，仍可逆
-            amp = self.amp_max * torch.tanh(self.amp_raw)
-            return torch.matrix_exp(W) * torch.exp(amp)
-        elif self.orth_param == "expm_free":                  # 可逆但不正交
-            # 🔴 实测（2026-12-10）：**这条会发散，且加饱和救不了**。
-            #   `P` 的尺度本来就大（±0.6 的 128×128 反对称 ⇒ ‖P‖_F≈100），只要训练
-            #   往对称成分上走一点，`exp(P)` 直接 inf ⇒ NaN（实测 50 步）。
-            #   环里的饱和（act="iso"/"tanh"）管的是**状态**，管不住**矩阵本身**。
-            #   ⇒ 想要"有界放大"，正确做法是 `A = diag(e^s)·R`（|s| ≤ s_max），
-            #     而不是对一般不方阵取 expm。这条留着只作反例，别直接用于训练。
-            R = torch.matrix_exp(self.P)
         else:
             R = torch.matrix_exp(W)                                 # expm：反对称 ⇒ 正交，能到 λ=−1
         if self.s is None:
@@ -859,9 +830,9 @@ class TRNN_Calc(TRNNBase):
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
                  z_q: int = 16, iso_sq=False, iso_R=4.0, use_phi: bool = False,
                  bidir: bool = False, ring_mode: str = "trnn",
-                 orth_param: str = "expm", ring_act: str = "none", **kw):
+                 orth_param: str = "expm", **kw):
         super().__init__(d, H, C, n2=n2, free_h=False,
-                         act=("iso" if use_phi else ring_act), seed=seed,
+                         act=("iso" if use_phi else "none"), seed=seed,
                          pm_scale=pm_scale, orth_param=orth_param, iso_sq=iso_sq,
                          iso_R=iso_R, out_hidden=out_hidden, **kw)
         self.z_q = int(z_q)
@@ -882,50 +853,28 @@ class TRNN_Calc(TRNNBase):
         self.Wsh = nn.Linear(H, self.z_q, bias=True)           # Z ← 记忆环状态（含 M_{t-1} 与 Ī_t）
         self.out = Readout((H + self.z_q) * (2 if self.bidir else 1), C, out_hidden)
 
-    def _clip_norm(self, Wh: torch.Tensor) -> torch.Tensor:
-        """把 `W_h` 的谱范数硬压到 1 —— **线性环的安全阀**。
-
-        为什么必须有：环里没有任何非线性，`‖W_h‖₂ > 1` 就意味着状态每步乘 2，
-        T=128 时到 1e27（实测：`orth_param="expm_free"` 训练 50 步就 ‖W_h‖₂=2.04、
-        ‖h‖≈5e27），反向直接 inf→NaN。正交 A 天然满足 `‖W_h‖≤1`；放开正交就必须自己管。
-
-        阈值 1.01 是留一点数值余量（正交时实测 1.0000，不触发 ⇒ 旧结果逐位不变）。
-
-        `clip_norm=False` 时**不夹**：那时必须靠**环内有界的饱和**（`act="iso"/"tanh"`）
-        兜住状态，否则 T 步下来必爆。两者是替代关系，不是叠加。
-        """
-        if not getattr(self, "clip_norm", True):
-            return Wh
-        nrm = torch.linalg.matrix_norm(Wh, 2)
-        return Wh if float(nrm.detach()) <= 1.01 else Wh / nrm
-
     def ring_matrix(self, A=None) -> torch.Tensor:
         """`(K,K)` 状态转移矩阵 —— 消融就换这一个东西。"""
         A = self.A_() if A is None else A
         if self.ring_mode == "trnn":
-            return self._clip_norm(A[:, : self.k * 2] @ self.Pm_t())
+            return A[:, : self.k * 2] @ self.Pm_t()
         if self.ring_mode == "no_rec":
             return torch.zeros_like(A)                  # 无状态反馈
         if self.ring_mode == "free_orth":
-            return self._clip_norm(A[:, : self.k * 2] @ self.Pm_learn)
+            return A[:, : self.k * 2] @ self.Pm_learn
         if self.ring_mode == "free_linear":
-            return self._clip_norm(self.Wh_free)
+            return self.Wh_free
         raise ValueError(self.ring_mode)
 
     def _hid(self, v):
         """记忆环的激活。**必须逐点一一映射**（否则环不可逆）。
 
-        - `none`：恒等（纯线性，可精确倒带）
-        - `tanh` / `atan`：**有界双射**（ℝ→(−1,1) / ℝ→(−π/2,π/2)）。有界 ⇒ 允许
-          `‖W_h‖>1` 也不会让状态指数爆炸；逐点严格单调 ⇒ 仍可逐元素反解。
-        - `iso`：实验室自己那套单调单射（**无界**，`a·x` 主导 ⇒ 管不住放大）。
+        `none`（恒等、纯线性、可精确倒带）与 `iso`（实验室那套单调单射）两种。
+        ⚠️ 2026-12-11 试过加 `tanh` / `atan`（有界双射）来兜住放大 —— 实测不掉分但也
+        **不涨分**（2.673 vs 2.671），且记忆半衰期从 10 步掉到 4 步 ⇒ 已移除。
         """
         if self.act_name == "none":
             return v
-        if self.act_name == "tanh":
-            return torch.tanh(v)
-        if self.act_name == "atan":
-            return torch.atan(v) * 2.0                  # 范围 ±π
         return self._phi(v)
 
     def _pass(self, xs, A=None):
@@ -1209,7 +1158,11 @@ class TRNN_CalcGate(TRNN_Calc):
         z = torch.zeros(B, self.z_q, device=xs.device)
         if A is None:
             A = self.A_()
-        WhT = (A[:, : self.k * 2] @ self.Pm_t()).T.contiguous()
+        # 🔴 必须走 `ring_matrix()`（2026-12-11 修）：原来这里自己算 `A[:, :2k] @ Pm_t()`，
+        #   **绕过了**记忆层放大 / 谱范数安全阀 / 消融开关 —— 只要模型带环内激活
+        #   （act≠none）或关掉快路径，这些开关就全是摆设（实测门控档开了 mem_gain，
+        #   训练 3000 步后 g 仍是 1.0000，前向改 g 完全不变）。
+        WhT = self.ring_matrix(A).T.contiguous()
         hs = []
         for xt in xs.unbind(1):
             h = self._hid(torch.addmm(xt, h, WhT))       # 记忆环（线性、可逆，一行未改）
@@ -1396,14 +1349,6 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
         return TRNN_Calc64(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_calc32":
         return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
-    if kind == "trnn_calc32_scaled":
-        # A = e^s·R（有界放大、仍可逆）+ 环内有界双射；需要 clip_norm=False
-        return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden,
-                           orth_param="scaled", ring_act="atan", clip_norm=False)
-    if kind == "trnn_calc32_free":
-        # A 只要求可逆（不正交）—— 见 orth_param="expm_free"
-        return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
-                           out_hidden=out_hidden, orth_param="expm_free")
     if kind == "trnn_calc32_legacy":
         return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
                            out_hidden=out_hidden,
@@ -1427,5 +1372,5 @@ ALL_MODELS = ["rnn", "gru", "lstm", "orth", "trnn", "trnn_tanh",
               "trnn_calc_gate", "trnn_calc_gate_liq", "trnn_calc_gate_bi",
               "trnn_calc_gate_liq_bi",
               "trnn_calc32_abl_norec", "trnn_calc32_abl_freepm",
-              "trnn_calc32_abl_freelin", "trnn_calc32_free", "trnn_calc32_scaled",
+              "trnn_calc32_abl_freelin",
               "trnn_legacy", "trnn_calc32_legacy"]

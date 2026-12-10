@@ -35,32 +35,24 @@ sys.path.insert(0, str(HERE.parent / "bench_seq"))
 
 from models import TRNN_Calc32                                    # noqa: E402
 
+# 环内激活只支持 `none`（纯线性）与 `iso`；2026-12-11 试过的 tanh/atan 有界双射
+# 与 e^s·R 放大档实测不涨分（2.673 vs 2.671，记忆反而从 10 步掉到 4 步）⇒ 已从代码里移除。
 CASES = [
-    ("expm",   "none", True,  "正交 A + 无激活（纯线性，手稿原样）"),
-    ("expm",   "tanh", True,  "正交 A + tanh（有界双射）"),
-    ("expm",   "atan", True,  "正交 A + atan（有界双射）"),
-    ("scaled", "atan", False, "e^s·R（可放大、仍可逆）+ atan"),
+    ("expm", "none", True, "正交 A + 无激活（纯线性，手稿原样）"),
+    ("expm", "none", True, "同上（重复一次，确认可重复）"),
 ]
 
 
 def phi_inv(y: torch.Tensor, name: str) -> torch.Tensor:
     if name == "none":
         return y
-    if name == "tanh":
-        return 0.5 * torch.log((1 + y) / (1 - y))          # artanh，torch 无此名
-    if name == "atan":
-        return torch.tan(y / 2.0)                             # 正向是 2·atan
     raise ValueError(name)
 
 
 def check(orth_param: str, ring_act: str, clip: bool, label: str):
     V, K, N2, B, T = 65, 64, 16, 2, 16
     torch.manual_seed(0)
-    m = TRNN_Calc32(V, K, V, n2=N2, seed=0, orth_param=orth_param,
-                    ring_act=ring_act, clip_norm=clip)
-    if orth_param == "scaled":                                # 先把放大打开，才有意义
-        with torch.no_grad():
-            m.amp_raw.fill_(2.0)                              # tanh(2)≈0.96 ⇒ e^{0.29}
+    m = TRNN_Calc32(V, K, V, n2=N2, seed=0, orth_param=orth_param)
     x = torch.randn(B, T, V) * 0.5
 
     with torch.no_grad():
@@ -87,4 +79,4 @@ def check(orth_param: str, ring_act: str, clip: bool, label: str):
 if __name__ == "__main__":
     for c in CASES:
         check(*c)
-    print("全部通过：状态里的输入块可以精确倒回（A 不必正交，φ 可以有界）")
+    print("全部通过：状态里的输入块可以精确倒回")
