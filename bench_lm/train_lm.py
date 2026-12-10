@@ -228,7 +228,8 @@ def make_model(spec: str, V: int, args):
     """
     from models import TRNN, TRNN_Calc, TRNN_Calc32, TRNN_CalcGate
     _CALC_CLS.update({"trnn": TRNN, "trnn_calc": TRNN_Calc,
-                      "trnn_calc32": TRNN_Calc32, "trnn_calc_gate": TRNN_CalcGate})
+                      "trnn_calc32": TRNN_Calc32, "trnn_calc_gate": TRNN_CalcGate,
+                      "trnn_calc32_free": TRNN_Calc32})
     name, kw = spec, {}
     if "[" in spec:
         name, body = spec.split("[", 1)
@@ -237,7 +238,11 @@ def make_model(spec: str, V: int, args):
             kw[k.strip()] = int(v) if v.strip().lstrip("-").isdigit() else v.strip()
     post = {k: kw.pop(k) for k in ("freeze", "wxinit") if k in kw}
 
-    if kw and name in _CALC_CLS:
+    if name == "trnn_calc32_free":                        # 别名 ⇒ 补上参数化
+        kw.setdefault("orth_param", "expm_free")
+    if kw:
+        if name not in _CALC_CLS:                          # 🔴 别静默丢参数（踩过：use_phi 被吞）
+            raise SystemExit(f"{name} 不接受参数 {list(kw)}；请在 _CALC_CLS 里登记它")
         m = _CALC_CLS[name](V, args.H, V, n2=args.n2, seed=args.seed,
                             out_hidden=args.out_hidden, **kw).to(DEV)
     else:
