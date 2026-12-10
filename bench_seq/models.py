@@ -376,9 +376,17 @@ class TRNNBase(nn.Module):
         #   为什么需要它：正交时 `‖Pm A‖_F² = 2k` ⇒ R² + (2n/2k)G² = 1（记忆与输入抢能量，
         #   见 docs §9.2）。放开正交，两件事才有可能同时变大；RNN 训练后谱范数能到 4.0
         #   就是靠这个（docs §9.1）。
-        if orth_param not in ("cayley", "expm", "expm_free"):
+        if orth_param not in ("cayley", "expm", "expm_free", "scaled"):
             raise ValueError(orth_param)
         self.orth_param = orth_param
+        # 有界放大：`A = e^s · R`（R 正交、s 被 tanh 夹住）。**两个可逆矩阵相乘 ⇒ 仍可逆**。
+        # 为什么不是 `expm(一般方阵)`：那个会溢出（见 A_() 里 expm_free 的反例）。
+        if orth_param == "scaled":
+            self.amp_raw = nn.Parameter(torch.zeros(()))        # s = amp_max·tanh(raw)，初值 0
+            self.amp_max = 0.30          # 放大上限 e^0.3 ≈ 1.35 倍/步
+        else:
+            self.amp_raw = None
+
         # 可学标量增益：`h = tanh( g · (Wx x + W_h h) )`，g = exp(log_gain)，初值 g=1。
         # 为什么需要它：正交 ⇒ 不能放大 ⇒ tanh 永远进不了饱和区 ⇒ 做不出"双稳态锁存器"
         # （parity 要的就是锁存）。给一个自由增益，模型自己决定要不要放大。
@@ -522,6 +530,9 @@ class TRNNBase(nn.Module):
         """`A = D · R`（行缩放）。`λ=0` 时 `s is None` ⇒ 直接返回 R，与正交版逐位一致。"""
         if self.orth_param == "cayley":
             R = skew_to_A(self.P)
+        elif self.orth_param == "scaled":                     # e^s·R：有界放大，仍可逆
+            amp = self.amp_max * torch.tanh(self.amp_raw)
+            return expm_to_A(self.P) * torch.exp(amp)
         elif self.orth_param == "expm_free":                  # 可逆但不正交
             # 🔴 实测（2026-12-10）：**这条会发散，且加饱和救不了**。
             #   `P` 的尺度本来就大（±0.6 的 128×128 反对称 ⇒ ‖P‖_F≈100），只要训练
@@ -820,9 +831,9 @@ class TRNN_Calc(TRNNBase):
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
                  z_q: int = 16, iso_sq=False, iso_R=4.0, use_phi: bool = False,
                  bidir: bool = False, ring_mode: str = "trnn",
-                 orth_param: str = "expm", **kw):
+                 orth_param: str = "expm", ring_act: str = "none", **kw):
         super().__init__(d, H, C, n2=n2, free_h=False,
-                         act=("iso" if use_phi else "none"), seed=seed,
+                         act=("iso" if use_phi else ring_act), seed=seed,
                          pm_scale=pm_scale, orth_param=orth_param, iso_sq=iso_sq,
                          iso_R=iso_R, out_hidden=out_hidden, **kw)
         self.z_q = int(z_q)
@@ -874,8 +885,20 @@ class TRNN_Calc(TRNNBase):
         raise ValueError(self.ring_mode)
 
     def _hid(self, v):
-        """记忆环的激活：`act='none'` 时就是恒等（纯线性，可精确倒带）。"""
-        return v if self.act_name == "none" else self._phi(v)
+        """记忆环的激活。**必须逐点一一映射**（否则环不可逆）。
+
+        - `none`：恒等（纯线性，可精确倒带）
+        - `tanh` / `atan`：**有界双射**（ℝ→(−1,1) / ℝ→(−π/2,π/2)）。有界 ⇒ 允许
+          `‖W_h‖>1` 也不会让状态指数爆炸；逐点严格单调 ⇒ 仍可逐元素反解。
+        - `iso`：实验室自己那套单调单射（**无界**，`a·x` 主导 ⇒ 管不住放大）。
+        """
+        if self.act_name == "none":
+            return v
+        if self.act_name == "tanh":
+            return torch.tanh(v)
+        if self.act_name == "atan":
+            return torch.atan(v) * 2.0                  # 范围 ±π
+        return self._phi(v)
 
     def _pass(self, xs, A=None):
         """跑一遍（记忆环 + Z），返回逐时刻 [h ; z]。`xs` 已含 A 的输入块与 bias。
@@ -1348,6 +1371,10 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
         return TRNN_Calc64(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_calc32":
         return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
+    if kind == "trnn_calc32_scaled":
+        # A = e^s·R（有界放大、仍可逆）+ 环内有界双射；需要 clip_norm=False
+        return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden,
+                           orth_param="scaled", ring_act="atan", clip_norm=False)
     if kind == "trnn_calc32_free":
         # A 只要求可逆（不正交）—— 见 orth_param="expm_free"
         return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
@@ -1375,5 +1402,5 @@ ALL_MODELS = ["rnn", "gru", "lstm", "orth", "trnn", "trnn_tanh",
               "trnn_calc_gate", "trnn_calc_gate_liq", "trnn_calc_gate_bi",
               "trnn_calc_gate_liq_bi",
               "trnn_calc32_abl_norec", "trnn_calc32_abl_freepm",
-              "trnn_calc32_abl_freelin", "trnn_calc32_free",
+              "trnn_calc32_abl_freelin", "trnn_calc32_free", "trnn_calc32_scaled",
               "trnn_legacy", "trnn_calc32_legacy"]
