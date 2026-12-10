@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""fast_scan.py —— 循环模型的两条加速原语（**只做等价变换，不改数学语义**）。
+"""fast_scan.py —— 循环模型的三条加速原语（**只做等价变换，不改数学语义**）。
 
-本模块服务 `models.py` 里的 TRNN 家族。两条原语：
+本模块服务 `models.py` 里的 TRNN 家族。三条原语：
+
+  1. `linear_scan(Wh, xs)`：记忆环的**分块闭式扫描**（见下）；
+  2. `z_scan(pre, WhzT, bz)`：旧 Z 支路的 CUDA graph（权重全部走显式入参）；
+  3. `graph_scan(step_fn, pres, z0)`：任意逐步循环的 CUDA graph（门控 / liquid 用）。
+
+后两条共用同一套缓存簿记（`_get_or_build`），但**语义边界不同**：`z_scan` 的
+`WhzT` / `bz` 是图输入，每次 `run` 都会 copy 进去，梯度也能沿输入回传；
+`graph_scan` 的 `step_fn` 若闭包了张量，那些张量既不是图输入、也拿不到梯度
+（详见 `graph_scan` 的警告）。
 
 ## 1. `linear_scan(Wh, xs)`：记忆环的**分块闭式扫描**
 
@@ -60,18 +69,18 @@ if FAST and torch.cuda.is_available():
 # --------------------------------------------------------------------------- #
 # 1. 线性递推的分块闭式扫描
 # --------------------------------------------------------------------------- #
-def _powers(Wh: torch.Tensor, n: int, start: int = 0) -> torch.Tensor:
-    """`Wh^start .. Wh^{start+n-1}`，倍增：ceil(log2(n+start)) 次批量 matmul。
+def _powers(Wh: torch.Tensor, n: int) -> torch.Tensor:
+    """`Wh^0 .. Wh^{n-1}`，倍增：ceil(log2(n)) 次批量 matmul。
 
     `P = [I, Wh]` 起步；每轮 `last = P[-1] @ Wh = Wh^{len}`，再 `P ⊕ (P @ last)`
     一次把长度翻倍。比逐个 `matrix_power` 少一个数量级的 launch。
     """
     K = Wh.shape[0]
     P = torch.stack([torch.eye(K, device=Wh.device, dtype=Wh.dtype), Wh])
-    while P.shape[0] < n + start:
+    while P.shape[0] < n:
         last = P[-1] @ Wh
         P = torch.cat([P, torch.matmul(P, last)], 0)
-    return P[start:start + n]
+    return P[:n]
 
 
 _TRI_CACHE: dict = {}
@@ -101,7 +110,7 @@ def linear_scan(Wh: torch.Tensor, xs: torch.Tensor, L: int = 16) -> torch.Tensor
     pad = nb * L - T
     if pad:
         xs = torch.cat([xs, xs.new_zeros(B, pad, K)], 1)
-    P = _powers(Wh, L + 1, 0)                     # Wh^0 .. Wh^L，一条倍增链算完
+    P = _powers(Wh, L + 1)                        # Wh^0 .. Wh^L，一条倍增链算完
     M0, M1 = P[:L], P[1:]                         # 块内用 0..L-1，块间修正用 1..L
     WhLT = M1[-1].T.contiguous()                  # Wh^L 的转置，给 addmm 用
     ci, cm = _tri(L, xs.device, xs.dtype)
@@ -140,11 +149,6 @@ def _z_eager(pre: torch.Tensor, WhzT: torch.Tensor, bz: torch.Tensor) -> torch.T
     return torch.stack(zs, 1)
 
 
-def _z_fn(pre: torch.Tensor, WhzT: torch.Tensor, bz: torch.Tensor) -> torch.Tensor:
-    """给 `make_graphed_callables` 用的普通函数（无模块参数，全部走入参）。"""
-    return _z_eager(pre, WhzT, bz)
-
-
 class _ZGraph:
     """一种 `(B,T,q)` 形状对应的一张图。"""
 
@@ -154,7 +158,7 @@ class _ZGraph:
             self.pre = pre.detach().clone().requires_grad_(True)
             self.W = WhzT.detach().clone().requires_grad_(True)
             self.bz = bz.detach().clone().requires_grad_(True)
-            self.call = torch.cuda.make_graphed_callables(_z_fn, (self.pre, self.W, self.bz))
+            self.call = torch.cuda.make_graphed_callables(_z_eager, (self.pre, self.W, self.bz))
         else:
             self.pre = pre.detach().clone()
             self.W = WhzT.detach().clone()
@@ -183,6 +187,34 @@ _ZMIN_HITS = 3        # 同形状第 3 次出现才抓图
 _ZMAX = 24            # 抓图总数上限（每张图带一个私有显存池）
 
 
+def _get_or_build(cache: dict, seen: dict, failed: set, key,
+                  min_hits: int, cap: int, build):
+    """两张图缓存共用的簿记：返回可用的图，或 `None`（这次走 eager）。
+
+    同一 key 第 `min_hits` 次出现、且总数未超 `cap` 才抓；抓图抛异常 ⇒ 记进
+    `failed`，这个 key 以后永远 eager。**只包住抓图本身**：replay / backward
+    的异常不在这里兜底（那属于抓图成功的图，退回 eager 也无法保证状态一致）。
+    """
+    g = cache.get(key)
+    if g is not None:
+        return g
+    if key in failed:
+        return None
+    n = seen.get(key, 0) + 1
+    seen[key] = n
+    if n < min_hits or len(cache) >= cap:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            g = build()
+        cache[key] = g
+        return g
+    except Exception:                              # noqa: BLE001  抓图失败 ⇒ 退回 eager
+        failed.add(key)
+        return None
+
+
 def z_scan(pre: torch.Tensor, WhzT: torch.Tensor, bz: torch.Tensor) -> torch.Tensor:
     """`z_t = tanh(addmm(bz, z_{t-1}, WhzT) + pre_t)`，形状不变时走 CUDA graph。
 
@@ -190,28 +222,17 @@ def z_scan(pre: torch.Tensor, WhzT: torch.Tensor, bz: torch.Tensor) -> torch.Ten
     各不相同、且各只出现一次，给它们抓图纯亏（预热 3 遍 + 抓图 + 一个私有显存池）；
     而 240 帧的整段会出现几百次，抓一次赚几百次。抓图失败或超过上限就退回 eager，
     结果永远正确、只是慢一点。
+
+    这里 `WhzT` / `bz` 是**图输入**（`_ZGraph.run` 每次 copy 进去）⇒ 权重更新后
+    replay 读到的是新值，反向也沿这两个输入回传。`graph_scan` 没这个保证。
     """
     if not FAST or not pre.is_cuda:
         return _z_eager(pre, WhzT, bz)
     key = (pre.shape[0], pre.shape[1], pre.shape[2], pre.dtype,
            pre.device.index, torch.is_grad_enabled())
-    g = _ZCACHE.get(key)
-    if g is None:
-        if key in _ZFAILED:
-            return _z_eager(pre, WhzT, bz)
-        n = _ZSEEN.get(key, 0) + 1
-        _ZSEEN[key] = n
-        if n < _ZMIN_HITS or len(_ZCACHE) >= _ZMAX:
-            return _z_eager(pre, WhzT, bz)
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                g = _ZGraph(pre, WhzT, bz, training=torch.is_grad_enabled())
-            _ZCACHE[key] = g
-        except Exception:                          # noqa: BLE001  抓图失败 ⇒ 退回 eager
-            _ZFAILED.add(key)
-            return _z_eager(pre, WhzT, bz)
-    return g.run(pre, WhzT, bz)
+    g = _get_or_build(_ZCACHE, _ZSEEN, _ZFAILED, key, _ZMIN_HITS, _ZMAX,
+                      lambda: _ZGraph(pre, WhzT, bz, training=torch.is_grad_enabled()))
+    return _z_eager(pre, WhzT, bz) if g is None else g.run(pre, WhzT, bz)
 
 
 def clear_zcache() -> None:
@@ -223,13 +244,18 @@ def clear_zcache() -> None:
 # --------------------------------------------------------------------------- #
 # 3. 通用「逐步循环 → CUDA graph」：给门控 / liquid 版的 Z 用
 # --------------------------------------------------------------------------- #
-def _generic_eager(step_fn, pres, z0):
-    """逐步实现（也是抓图时录下来的那一串 kernel）。`pres` 是若干 `(B,T,d)`。"""
+def _generic_eager(step_fn, pres, z0, params=()):
+    """逐步实现（也是抓图时录下来的那一串 kernel）。
+
+    `pres` 是若干 `(B,T,d)`（随时刻变的输入）；`params` 是若干**与时刻无关的权重**。
+    🔴 权重必须走 `params`（= 图输入），**不能靠闭包烤进去** —— 闭包里的张量
+    在图 replay 时用的是**抓图那一刻**的数值，而且反向**不回流**（实测 grad=None）。
+    """
     zs = []
     z = z0
     T = pres[0].shape[1]
     for t in range(T):
-        z = step_fn(z, *[p[:, t] for p in pres])
+        z = step_fn(z, *[p[:, t] for p in pres], *params)
         zs.append(z)
     return torch.stack(zs, 1)
 
@@ -237,28 +263,29 @@ def _generic_eager(step_fn, pres, z0):
 class _GenericGraph:
     """一种 `(pres shapes, q)` 组合对应的一张图。"""
 
-    def __init__(self, step_fn, pres, z0, training: bool):
+    def __init__(self, step_fn, pres, z0, params, training: bool):
         self.step_fn = step_fn
         self.training = training
-        if training:
-            self.pres = [p.detach().clone().requires_grad_(True) for p in pres]
-            self.z0 = z0.detach().clone().requires_grad_(True)
-            self.call = torch.cuda.make_graphed_callables(
-                lambda *a: _generic_eager(step_fn, a[1:], a[0]), (self.z0, *self.pres))
+        n_p = len(pres)
+        if training:                                # 已由 `graph_scan` 挡掉，这里只留防御
+            raise RuntimeError("graph 只在 no_grad 下使用")
         else:
             self.pres = [p.detach().clone() for p in pres]
+            self.params = [p.detach().clone() for p in params]
             self.z0 = z0.detach().clone()
             for _ in range(3):
-                _generic_eager(step_fn, self.pres, self.z0)
+                _generic_eager(step_fn, self.pres, self.z0, self.params)
             torch.cuda.synchronize()
             self.g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.g):
-                self.out = _generic_eager(step_fn, self.pres, self.z0)
+                self.out = _generic_eager(step_fn, self.pres, self.z0, self.params)
 
-    def run(self, pres, z0):
+    def run(self, pres, z0, params):
         if self.training:
-            return self.call(z0, *pres)
+            return self.call(z0, *pres, *params)
         for dst, src in zip(self.pres, pres):
+            dst.copy_(src)
+        for dst, src in zip(self.params, params):
             dst.copy_(src)
         self.z0.copy_(z0)
         self.g.replay()
@@ -272,7 +299,7 @@ _GEN_MIN_HITS = 3
 _GEN_MAX = 24
 
 
-def graph_scan(step_fn, pres, z0, tag: str = "z"):
+def graph_scan(step_fn, pres, z0, params=(), tag: str = "z"):
     """把 `for t in range(T): z = step_fn(z, *pres[:][:,t])` 整段抓成一张 CUDA graph。
 
     为什么需要：门控 / liquid 版的 Z 在 240 帧上有 **240 次 python 循环 + 2~4 个 kernel**，
@@ -280,29 +307,32 @@ def graph_scan(step_fn, pres, z0, tag: str = "z"):
     旧 Z（`z_scan`）就是因为抓了图才只要 42 ms/step；门控版第一版没抓 ⇒ 慢 9 倍。
 
     与 `z_scan` 同一套策略：同形状第 `_GEN_MIN_HITS` 次出现才抓、上限 `_GEN_MAX`、
-    抓图失败自动退回 eager（**结果永远正确，只是慢一点**）。
+    抓图失败自动退回 eager。
+
+    ⚠️ **`step_fn` 闭包进来的张量不是图输入**：
+      - 反向时梯度不会回传给它们（`make_graphed_callables` 只对 `z0` / `pres` 求导）；
+      - replay 用的是抓图时那份数据。调用方如果每次新建 `.T.contiguous()`，优化器
+        的更新**不会**进图（实测权重 +1 后输出偏差 2.0）。
+    所以训练时要把可学权重放进 `pres`，或者只在 `torch.no_grad()` 下用本函数。
+    另外 `key` 只含 `tag` + 形状，**不含模型身份**：同一进程里先后训两个同 tag、
+    同形状的模型会共用第一张图。
     """
-    if not FAST or not z0.is_cuda:
-        return _generic_eager(step_fn, pres, z0)
-    key = (tag, z0.shape, tuple(p.shape for p in pres), z0.dtype,
+    # 🔴 **训练（需要梯度）时直接 eager，不抓图。**
+    # 理由：`make_graphed_callables` 的图只能反向一次，同一个 callable 反复
+    # forward+backward 会报 "Trying to backward through the graph a second time"；
+    # 而且闭包里的权重曾经不回流（见 `_generic_eager` 的说明）。
+    # 推理（`no_grad`）走图，那里才是真正省时间的地方。
+    if not FAST or not z0.is_cuda or torch.is_grad_enabled():
+        return _generic_eager(step_fn, pres, z0, params)
+    # 🔴 key 里必须带 `tag`，而调用方要把**模型身份**放进 tag：
+    #    否则同一进程里先后训两个同形状的模型会共用第一张图（用的是别人的权重）。
+    key = (tag, z0.shape, tuple(p.shape for p in pres),
+           tuple(p.shape for p in params), z0.dtype,
            z0.device.index, torch.is_grad_enabled())
-    g = _GEN_CACHE.get(key)
-    if g is None:
-        if key in _GEN_FAILED:
-            return _generic_eager(step_fn, pres, z0)
-        n = _GEN_SEEN.get(key, 0) + 1
-        _GEN_SEEN[key] = n
-        if n < _GEN_MIN_HITS or len(_GEN_CACHE) >= _GEN_MAX:
-            return _generic_eager(step_fn, pres, z0)
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                g = _GenericGraph(step_fn, pres, z0, training=torch.is_grad_enabled())
-            _GEN_CACHE[key] = g
-        except Exception:                          # noqa: BLE001  抓图失败 ⇒ 退回 eager
-            _GEN_FAILED.add(key)
-            return _generic_eager(step_fn, pres, z0)
-    return g.run(pres, z0)
+    g = _get_or_build(_GEN_CACHE, _GEN_SEEN, _GEN_FAILED, key, _GEN_MIN_HITS, _GEN_MAX,
+                      lambda: _GenericGraph(step_fn, pres, z0,
+                                            training=torch.is_grad_enabled()))
+    return _generic_eager(step_fn, pres, z0) if g is None else g.run(pres, z0)
 
 
 def clear_gencache() -> None:

@@ -59,32 +59,51 @@ def cell(rows, key):
     return f"{m:.4f} ±{half:.4f} (n={len(v)})"
 
 
+def _base(name: str) -> str:
+    """去掉 λ 后缀：`trnn_dr@λ2` → `trnn_dr`（排序/显示名都按基名查表）。"""
+    return name.split("@", 1)[0]
+
+
+def _label(name: str) -> str:
+    """显示名：基名查 `NICE`，λ 后缀原样保留（`trnn_dr@λ6` → `**TRNN(D·R)**@λ6`）。"""
+    base = _base(name)
+    nice = NICE.get(base, base)
+    return nice + name[len(base):]
+
+
 def build(rows):
     by = defaultdict(lambda: defaultdict(list))
     for r in rows:
+        task = r.get("task")
+        if task not in METRIC:              # 旧结果里可能有已移走的任务（如 cuts）
+            continue
         # 同一个模型名可能对应不同 λ，用 λ 区分
         name = r["model"]
         if name.startswith("trnn_dr") and r.get("dr_lam"):
             name = f"{name}@λ{r['dr_lam']:g}"
-        by[(r["task"], r["T"])][name].append(r)
+        by[(task, r.get("T"))][name].append(r)
     out = []
     for (task, T), models in by.items():
-        key, name = METRIC[task]
-        models_present = [m for m in ORDER if m in models]
+        key, metric = METRIC[task]
+        models_present = [m for m in models if _base(m) in ORDER]
+        if not models_present:              # 全是不认识的模型：这一组没法渲染
+            continue
+        models_present.sort(key=lambda m: (ORDER.index(_base(m)), m))
         any_r = models[models_present[0]][0]
         extra = ""
         if task == "echo":
             extra = f"（k={ECHO_K.get(T, '?')}）"
         elif task in ("parity", "sine"):
-            extra = f"（T={T}）"
-        out.append(f"\n### {LABEL[task]}{extra}  ·  H={any_r['H']} 2n={any_r['n2']} "
-                   f"steps={any_r['steps']} lr={any_r['lr']:g}\n")
-        out.append(f"主指标：**{name}**（越大越好）\n")
-        out.append("| 模型 | " + name + " | 参数量 | 墙钟 |")
+            extra = f"（T={T if T is not None else '?'}）"
+        out.append(f"\n### {LABEL.get(task, task)}{extra}  ·  H={any_r['H']} "
+                   f"2n={any_r['n2']} steps={any_r['steps']} lr={any_r['lr']:g}\n")
+        out.append(f"主指标：**{metric}**（越大越好）\n")
+        out.append("| 模型 | " + metric + " | 参数量 | 墙钟 |")
         out.append("|---|---|---|---|")
         for m in models_present:
             rs = models[m]
-            out.append(f"| {NICE[m]} | {cell(rs, key)} | {rs[0]['params']:,} | "
+            nice = _label(m)
+            out.append(f"| {nice} | {cell(rs, key)} | {rs[0]['params']:,} | "
                        f"{sum(r['sec'] for r in rs) / len(rs):.0f}s |")
         # 额外列
         if task == "echo":
@@ -95,7 +114,8 @@ def build(rows):
             out.append("|---|---|---|")
             for m in models_present:
                 rs = models[m]
-                out.append(f"| {NICE[m]} | {cell(rs, 'mse')} | {cell(rs, 'r2')} |")
+                nice = _label(m)
+                out.append(f"| {nice} | {cell(rs, 'mse')} | {cell(rs, 'r2')} |")
     return "\n".join(out)
 
 

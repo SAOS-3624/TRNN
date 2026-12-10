@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -71,7 +72,7 @@ FAMILIES = {
     "白噪声": lambda L, r: _norm(r.normal(size=L)),
     "1/f 噪声(粉红)": lambda L, r: _norm(np.fft.irfft(
         np.fft.rfft(r.normal(size=L)) / np.maximum(np.arange(L // 2 + 1), 1) ** 0.5, n=L)),
-    "AR(1) ρ=0.9": lambda L, r: _norm(np.cumsum(0) if False else _ar1(L, r, 0.9)),
+    "AR(1) ρ=0.9": lambda L, r: _norm(_ar1(L, r, 0.9)),
     # —— 局部化在时域（谱宽）——
     "高斯脉冲": lambda L, r: _norm(np.exp(-((_t(L) - L / 3) / (L / 12)) ** 2)),
     "方波": lambda L, r: _norm(np.sign(np.sin(2 * np.pi * 2 * _t(L) / L))),
@@ -110,7 +111,7 @@ def best_comb(cand, M, energies):
             s = sum(e.get(b, 0.0) for b in S)
             if s > best_s:
                 best_s, best = s, S
-    return np.array(best or list(cand[:M]))
+    return np.array(best if best is not None else list(cand[:M]))
 
 
 def train_learned(cand, M, X, steps=400, lr=0.15, seed=0):
@@ -185,7 +186,10 @@ def main():
         cand = interior_bins(L)
         M = max(1, int(round(len(cand) * a.ratio)))
         for name, gen in FAMILIES.items():
-            r = np.random.default_rng(hash((name, L)) % (2 ** 31))
+            # ⚠️ 不能用内置 hash()：字符串哈希按 PYTHONHASHSEED 每进程随机化，
+            #    同一族/同一维度每次跑都会换一批数据。crc32 是稳定的。
+            seed = zlib.crc32(f"{name}|{L}".encode("utf-8"))
+            r = np.random.default_rng(seed)
             X = np.stack([gen(L, r) for _ in range(a.samples)])
             ntr = int(a.samples * 0.7)
             Xtr, Xte = X[:ntr], X[ntr:]

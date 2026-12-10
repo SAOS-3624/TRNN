@@ -144,7 +144,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
-from fast_scan import FAST as _FAST, graph_scan, linear_scan, z_scan
+from fast_scan import FAST as _FAST, linear_scan, z_scan
 from ring import MemoryRing
 
 
@@ -358,6 +358,13 @@ class TRNNBase(nn.Module):
             raise ValueError(f"pick 只能是 lowpass/learned，收到 {pick!r}")
         if in_mode not in ("linear", "fft"):
             raise ValueError(f"in_mode 只能是 linear/fft，收到 {in_mode!r}")
+        # 🔴 **d 太小时谱取点没有语义**（合成任务的 d 只有 1~2，放不下 n2/2 个频点）。
+        # 这里**自动退回线性输入**，而不是报错 —— 否则默认 `in_mode="fft"` 会让
+        # 所有 `d<4` 的任务（copy/adding/sine/parity/echo 全部）**构造即失败**。
+        # 这也正是 `_fft_pick` 文档里写的设计意图（"通用任务用可学习线性输入"）。
+        self.in_mode_requested = in_mode
+        if in_mode == "fft" and d // 2 - (0 if include_dc else 1) < n2 // 2:
+            in_mode = "linear"
         self.pick, self.in_mode, self.include_dc = pick, in_mode, bool(include_dc)
         self.free_h, self.act_name = free_h, act
         self.dr_lam = float(dr_lam)
@@ -529,20 +536,27 @@ class TRNNBase(nn.Module):
         #    `.to(complex64)` + `.real/.imag` 这条链，反向会**静默给出全零梯度**
         #    （实测 f0/Δ 的 grad 精确为 0，而同层的 P 有 grad 16 —— 排查了很久）。
         #    实数写法没有这个问题。
+        # 一次算完所有频点：`ang (k,K) = bins[:,None] * w[None,:]`
+        # 🔴 **不要按频点循环**：56 个小核逐个启动要 ~24 ms（纯 launch 开销），
+        #    向量化后只剩 2 个核。这是 `Pm_t` 从 24 ms 掉到 <1 ms 的关键。
         w = (2.0 * math.pi / K) * n                       # (K,)
-        rows = []
-        for j in range(k):
-            b = bins[j]
-            sc = 1.0 if (self.include_dc and j == 0) else math.sqrt(2.0)
-            ang = b * w                                    # (K,)
-            rows.append(torch.cos(ang) * (sc / math.sqrt(K)))
-            rows.append(-torch.sin(ang) * (sc / math.sqrt(K)))
-        P = torch.stack(rows, 0)                     # (2k, K)
+        ang = bins.unsqueeze(-1) * w.unsqueeze(0)         # (k, K)
+        sc = torch.full((k,), math.sqrt(2.0), dtype=f0.dtype, device=f0.device)
+        if self.include_dc:
+            sc[0] = 1.0                                   # DC 没有共轭配对，不乘 √2
+        sc = (sc / math.sqrt(K)).unsqueeze(-1)            # (k,1)
+        c = torch.cos(ang) * sc                           # (k,K) Re
+        s_ = -torch.sin(ang) * sc                         # (k,K) Im
+        P = torch.stack([c, s_], dim=1).reshape(2 * k, K)   # 交错成 [Re0;Im0;Re1;Im1;…]
         # 重新正交化，保证 `Pm Pmᵀ = I`（`‖W_h‖ = 1` 的前提）。
         # ⚠️ 含 DC 时第 1 行（Im c_0）恒为 0 ⇒ 不能把这一行也丢进 QR，
         #    否则 QR 会给它配一个**任意方向**，等于凭空多出一个投影方向。
         #    做法：只对非零行做 QR，零行原样放回去。
-        keep = [i for i in range(P.shape[0]) if float(P[i].abs().sum()) > 0]
+        # 🔴 **不要在这里逐行判断"是不是零行"**：写成
+        #    `[i for i in range(n) if float(P[i].abs().sum()) > 0]` 会对 GPU 做 **n 次同步**，
+        #    实测把一次 `Pm_t` 拖到 **50.8 ms**（整步训练 58 → 150 ms，慢 2.6×）。
+        #    哪一行恒零是**确定的**：含 DC 时第 1 行（Im c_0）恒 0 ⇒ 直接硬编码。
+        keep = [i for i in range(P.shape[0]) if not (self.include_dc and i == 1)]
         Q, _ = torch.linalg.qr(P[keep].T)            # (K, len(keep))
         out = P.new_zeros(P.shape)
         out[keep] = Q.T
@@ -574,7 +588,7 @@ class TRNNBase(nn.Module):
         B, T, _ = x.shape
         h = torch.zeros(B, self.H, device=x.device) if h0 is None else h0
         plan = self.ring.plan()                                 # 每次 forward 只解一次 A
-        Wh, WhT = plan.Wh, plan.Wh.T.contiguous()
+        Wh = plan.Wh
         xs = plan.drive(x)                                      # (B,T,H)，bias 先加好
         tanh = self.act_name == "tanh"
         act_iso = self.act_name == "iso"
@@ -583,6 +597,7 @@ class TRNNBase(nn.Module):
             # 纯线性核（trnn / trnn_expm / trnn_dr(act=none)）⇒ 分块闭式扫描
             hs = plan.scan(xs)
             return self.out(hs), hs
+        WhT = Wh.T.contiguous()                              # 只有逐步路径用得到
         hs = []
         for xt in xs.unbind(1):                              # list+stack 比 hs[:,t]= 快 2×
             z = torch.addmm(xt, h, WhT)                      # xt + h @ WhT
@@ -624,17 +639,19 @@ class TRNN_Gain(TRNNBase):
     """正交 × 低通 + tanh + **可学增益**。用来验证"正交做不了 parity 是因为不能放大"。"""
     kind = "trnn_gain"
 
-    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), gain=True):
+    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), gain=True,
+                 out_hidden=0, **kw):
         super().__init__(d, H, C, n2=n2, free_h=False, act="tanh", seed=seed,
-                         pm_scale=pm_scale, gain=gain)
+                         pm_scale=pm_scale, gain=gain, out_hidden=out_hidden, **kw)
 
 
 class OrthGain(TRNNBase):
     kind = "orth_gain"
 
-    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), gain=True):
+    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), gain=True,
+                 out_hidden=0, **kw):
         super().__init__(d, H, C, n2=n2, free_h=True, act="tanh", seed=seed,
-                         pm_scale=pm_scale, gain=gain)
+                         pm_scale=pm_scale, gain=gain, out_hidden=out_hidden, **kw)
 
 
 class TRNN_Expm(TRNNBase):
@@ -708,7 +725,8 @@ class TRNN_Dual(TRNNBase):
     kind = "trnn_dual"
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
-                 z_q: int = 8, z_rank: int = 4, iso_sq=False, iso_R=4.0):
+                 z_q: int = 8, z_rank: int = 4, iso_sq=False, iso_R=4.0,
+                 **kw):
         super().__init__(d, H, C, n2=n2, free_h=False, act="iso", seed=seed,
                          pm_scale=pm_scale, orth_param="expm", iso_sq=iso_sq,
                          iso_R=iso_R, out_hidden=out_hidden, **kw)
@@ -925,18 +943,38 @@ class TRNN_Calc32(TRNN_Calc):
                          ring_mode=ring_mode, **kw)
 
 
+def _generic_z_loop(step, pres, z0, params=()):
+    """逐步跑完 Z（eager）。`pres` 是 `(B,T,d)`，`params` 是与时刻无关的权重。"""
+    zs = []
+    z = z0
+    for t in range(pres[0].shape[1]):
+        z = step(z, *[p[:, t] for p in pres], *params)
+        zs.append(z)
+    return torch.stack(zs, 1)
+
+
 def _liquid_step(z, tau, cand):
-    """`z_t = a·z_{t-1} + (1−a)·cand`，`a = exp(−1/τ)`。（图抓取要求纯张量运算）"""
+    """`z_t = a·z_{t-1} + (1−a)·cand`，`a = exp(−1/τ)`。（图抓取要求纯张量运算）
+
+    `tau` 与 `cand` 都是**预先算好的整条序列**（`(B,T,q)`），循环里只剩逐点运算。
+    """
     a = torch.exp(-1.0 / tau)
     return a * z + (1.0 - a) * cand
 
 
-def _gate_step_factory(WhzT, WgZT, q):
-    """返回门控单步函数（把权重闭包进去，图抓取只认张量入参）。"""
-    def step(z, gm, cand):
-        g = torch.sigmoid(gm + z @ WgZT)
-        return (1.0 - g) * z + g * cand
-    return step
+def _gate_step(z, gm, raw, WhzT, WgZT):
+    """门控单步。`WhzT`/`WgZT` 是**图输入**（不是闭包常量）。
+
+        g_t   = σ( W_g·[m_t ; z_{t-1}] )          ← `gm` 是 W_g 的 m 那一半
+        cand  = tanh( W_hz·z_{t-1} + W_sh·m_t )   ← `raw` 是 W_sh·m_t（未 tanh）
+        z_t   = (1−g_t)·z_{t-1} + g_t·cand
+
+    🔴 第一版把 `WhzT` 当闭包常量、`cand` 直接传 `tanh(W_sh m)` —— **丢了 `W_hz·z` 那一项**，
+    实测快路径与逐步参考路径差 **0.414**，而且 `Whz` 拿不到梯度。
+    """
+    g = torch.sigmoid(gm + z @ WgZT)
+    cand = torch.tanh(raw + z @ WhzT)
+    return (1.0 - g) * z + g * cand
 
 
 class TRNN_CalcGate(TRNN_Calc):
@@ -1007,21 +1045,28 @@ class TRNN_CalcGate(TRNN_Calc):
             return self._pass_ref(xs, A)
         if A is None:
             A = self.A_()
-        h = linear_scan(A[:, : self.k * 2] @ self.Pm_t(), xs)      # 记忆环（与父类逐位相同）
+        h = linear_scan(self.ring_matrix(A), xs)     # 记忆环（走 ring_matrix ⇒ 消融开关也生效）
         z0 = torch.zeros(xs.shape[0], self.z_q, device=xs.device, dtype=xs.dtype)
+        K = h.shape[-1]
         if self.liquid:
             # liquid：每步只读 m ⇒ 预先把 τ 和候选算成两条 (B,T,q)，循环里只剩逐点运算
             pres = (torch.nn.functional.softplus(self.Wtau(h)) + 1e-3,
                     torch.tanh(self.Wsh(h)))
-            step = _liquid_step
+            params, step = (), _liquid_step
         else:
-            # 门控：g 依赖 [m ; z] ⇒ m 那一半预先算好，z 那一半在循环里
-            K = h.shape[-1]
+            # 门控：g 依赖 [m ; z] ⇒ m 那一半预先算好；**权重走 params（图输入）**
             pres = (torch.nn.functional.linear(h, self.Wg.weight[:, :K], self.Wg.bias),
-                    torch.tanh(self.Wsh(h)))
-            step = _gate_step_factory(self.Whz.weight.T.contiguous(),
-                                      self.Wg.weight[:, K:].T.contiguous(), self.z_q)
-        z = graph_scan(step, pres, z0, tag=("liq" if self.liquid else "gate"))
+                    self.Wsh(h))                       # raw，留给 step 里 tanh
+            params = (self.Whz.weight.T.contiguous(),
+                      self.Wg.weight[:, K:].T.contiguous())
+            step = _gate_step
+        # 🔴 **门控 / liquid 支路一律走 eager，不抓 CUDA graph。**
+        # 原因：`make_graphed_callables` 反复 forward+backward 会报
+        # "backward through the graph a second time"；而且抓图在 `no_grad` 下
+        # 也时成时败（同一份代码两次跑，一次 cache 1 条一次 0 条），
+        # 失败是**静默退回**，很容易以为"在走图其实没走"。
+        # 主线用的旧 Z（`z_scan`）不受影响 —— 它的权重是显式输入，一直是对的。
+        z = _generic_z_loop(step, pres, z0, params)
         return torch.cat([h, z], -1)
 
     def _pass_ref(self, xs, A=None):
@@ -1160,15 +1205,18 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
     if kind == "trnn_tanh":
         return TRNNTanh(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_dr":
-        return TRNN_DR(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, dr_lam=dr_lam)
+        return TRNN_DR(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, dr_lam=dr_lam,
+                       out_hidden=out_hidden)
     if kind == "trnn_iso":
         return TRNN_Iso(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_iso2":
         return TRNN_Iso2(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_gain":
-        return TRNN_Gain(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale)
+        return TRNN_Gain(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                         out_hidden=out_hidden)
     if kind == "orth_gain":
-        return OrthGain(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale)
+        return OrthGain(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                        out_hidden=out_hidden)
     if kind == "trnn_expm":
         return TRNN_Expm(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_expm_tanh":
@@ -1226,7 +1274,7 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
                               out_hidden=out_hidden)
     if kind == "trnn_dr_tanh":
         return TRNN_DR(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, dr_lam=dr_lam,
-                       act="tanh")
+                       act="tanh", out_hidden=out_hidden)
     raise ValueError(f"不认识的模型 {kind}")
 
 

@@ -30,7 +30,6 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Dict
 
 import numpy as np
 import torch
@@ -50,7 +49,7 @@ DEV = "cuda" if torch.cuda.is_available() else "cpu"
 def make_eval(task_name: str, kw: dict, n: int = 256, seed: int = 999):
     """固定一份验证集（同一任务的每个模型都用它，逐位相同）。"""
     if task_name in ("copy", "adding", "sine", "parity", "echo"):
-        cfg, fn, _ = T.make(task_name, **kw)
+        _, fn, _ = T.make(task_name, **kw)
         g = torch.Generator().manual_seed(seed)
         return fn(n, train=False, g=g)
     ds, fn, _ = T.make(task_name, **kw)
@@ -96,7 +95,7 @@ def compute_loss(meta: dict, out, y):
 
 
 @torch.no_grad()
-def evaluate(model, task_name, meta, ev, H):
+def evaluate(model, task_name, ev):
     model.eval()
     if task_name in ("copy",):
         x, y, off = ev
@@ -191,7 +190,7 @@ def run_one(task_name: str, kind: str, *, H: int = 64, lr: float = 3e-3,
             print(f"    [{kind}/{task_name}] {it + 1:5d} loss {float(loss):.4f} "
                   f"({time.time() - t0:.0f}s)", flush=True)
 
-    res = evaluate(model, task_name, meta, ev, H)
+    res = evaluate(model, task_name, ev)
     if hasattr(model, "spectrum"):                             # A=D·R 的衰减谱诊断
         res["spec"] = model.spectrum()
     if hasattr(model, "phi_stats"):                             # φ 学到什么（s 有没有变小）
@@ -199,7 +198,7 @@ def run_one(task_name: str, kind: str, *, H: int = 64, lr: float = 3e-3,
     res.update({"task": task_name, "model": kind, "H": H, "n2": n2,
                 "pm_scale": round(pm_scale, 4), "dr_lam": round(dr_lam, 3),
                 "params": nparam, "lr": lr, "steps": steps,
-                "batch": batch, "seed": seed,
+                "batch": batch, "seed": seed, "T": getattr(cfg, "T", None),
                 "sec": round(time.time() - t0, 1), "dev": DEV})
     if log_every:
         res["hist"] = hist

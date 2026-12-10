@@ -107,10 +107,12 @@ class MemoryRing:
 
     def plan(self) -> RingPlan:
         A = self._A()
-        Pm = self.owner.Pm_t() if hasattr(self.owner, "Pm_t") else self.owner.Pm
         Wx, b = self.owner.Wx, self.owner.b
         if self.free_h:                       # 自由 H：整块 A 都给状态（调试/对照用）
+            # 这条支路不用低通投影。原来无条件先取 `Pm_t()`，free_h 时白算一次
+            # （pick="learned" 还要跑 cos/sin + QR），结果却被丢掉。
             return RingPlan(A=A, Wh=A, W=Wx.weight.T, b=b, k=self.k)
+        Pm = self.owner.Pm_t()
         Wh = A[:, : 2 * self.k] @ Pm
         W = Wx.weight.T @ A[:, 2 * self.k:].T
         return RingPlan(A=A, Wh=Wh, W=W, b=b, k=self.k)
