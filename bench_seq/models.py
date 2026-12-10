@@ -152,7 +152,7 @@ from ring import MemoryRing
 # P_m：固定的酉 DFT 低通（re_im 口径），与 cell.py 的 lowpass 逐位对应
 # --------------------------------------------------------------------------- #
 def dft_lowpass(K: int, k: int, exclude_endpoints: bool = True,
-                scale: float = math.sqrt(2.0)) -> torch.Tensor:
+                scale: float = math.sqrt(2.0), include_dc: bool = True) -> torch.Tensor:
     """返回 **(2k, K)** 的实矩阵，作用 `R^K → R^{2k}`：`v ↦ [Re c_S ; Im c_S]`，c = rfft(v)/√K。
 
     ## `scale=√2` 是必须的（这是本轮挖出来的一个真问题）
@@ -168,24 +168,70 @@ def dft_lowpass(K: int, k: int, exclude_endpoints: bool = True,
 
     ⇒ 默认 `scale=√2`（按设计意图）；`scale=1.0` 保留 `cell.py` 原口径，用来做那一列对照。
 
-    - `S` 取**内部频点**（跳过 0 与 K/2）。README 硬事实 ①：端点在 re_im 口径下占 2 槽位
-      只给 1 个实自由度，`rank(P_m)` 会掉，回溯立刻锁死。
+    ## `include_dc=True`（2026-12-09 修正，默认开）
+
+    第一版写「跳过 0 与 K/2，否则 rank 掉、回溯锁死」。**实测这句话过度了**：
+
+        | K=32, 2k=12 | rank | σ_min | 代价 |
+        |---|---|---|---|
+        | 跳过 0 号 | 12/12 | 1.0 | — |
+        | 含 0 号   | **11/12** | 0（那两行里有一行恒 0） | **只掉 1** |
+
+    `Im c_0 ≡ 0` ⇒ 那两行线性相关 ⇒ rank 少 1；但**那一列恒为 0 ⇒ `A` 的对应列只是被乘 0
+    ⇒ 对 A 无害**。收益是巨大的：带直流/均值的数据，跳过 0 号**完全还原不出来**
+    （实测 R² = **−115**），含进来变 **+0.22**。
+
+    ⇒ 默认 `include_dc=True`。K/2（Nyquist）收益小，仍然跳过。
     - Re/Im 对 v 都是线性的 ⇒ 整个 lowpass 可以烘成一个实矩阵，**不是近似**。
     - 行是标准正交的（|f_b| 每元素 1/√K、K 个元素）⇒ `P_m P_mᵀ = I`、‖P_m‖ = 1。
     """
     rl = K // 2 + 1
-    lo, hi = (1, rl - 1) if exclude_endpoints else (0, rl)
+    lo = 0 if include_dc else 1
+    hi = (rl - 1) if exclude_endpoints else rl        # 默认跳过 K/2
     bins = list(range(lo, hi))[:k]
     if len(bins) != k:
         raise ValueError(f"K={K} 只有 {len(bins)} 个可用内部频点，要 {k} 个")
     n = torch.arange(K, dtype=torch.float64)
     rows = []
     for b in bins:
-        f = torch.exp(-2j * math.pi * b * n / K) / math.sqrt(K) * scale   # ⚠️ scale 必须乘上
+        # ⚠️ `scale=√2` 是补偿「内部频点在 Parseval 里算两份」的。
+        # **0 号（DC）与 K/2 没有共轭配对、只算一份 ⇒ 不能乘 √2**，
+        # 否则那一行范数变成 √2、`Pm Pmᵀ` 的那个对角元变成 2 ⇒ 直流方向被放大两倍。
+        sc = 1.0 if (b == 0 or b == K // 2) else scale
+        f = torch.exp(-2j * math.pi * b * n / K) / math.sqrt(K) * sc
         rows.append(f.real.float())
         rows.append(f.imag.float())
     P = torch.stack(rows, dim=0)                          # (2k, K)
     return P
+
+
+def _fft_pick(d: int, n2: int, include_dc: bool = True) -> torch.Tensor:
+    """输入那一路的谱取点矩阵 `(n2, d)`：`x (d) → [Re c_S ; Im c_S] (n2)`。
+
+    ## 为什么要它（2026-12-10 用户指出的普适性问题）
+
+    第一版结论「输入那一路做傅里叶变换没用」是**只看了 14 维特征**得出的。
+    但 14 维是当前这个任务的偶然 —— 以后可能是语言模型的上百维嵌入、动捕通道、
+    传感器阵列，**输入本身就是一段采样信号**，那时候取点才有意义。
+
+    实测（`probe/probe_select_v2.py`，10 族 × 维度 16~256）：
+    维度越高，谱取点的价值越大；L≥64 时结构族基本都能到上限 95% 以上。
+
+    `d` 太小（放不下 `n2/2` 个频点）时退化成「补零到够用」，由调用方决定是否用 linear。
+    """
+    nb = n2 // 2
+    lo = 0 if include_dc else 1
+    hi = d // 2
+    if hi - lo < nb:
+        raise ValueError(f"d={d} 放不下 {nb} 个频点（可用 {max(0, hi - lo)} 个）")
+    n = torch.arange(d, dtype=torch.float64)
+    rows = []
+    for j, b in enumerate(range(lo, lo + nb)):
+        sc = 1.0 if (b == 0 or b == d // 2) else math.sqrt(2.0)
+        f = torch.exp(-2j * math.pi * b * n / d) / math.sqrt(d) * sc
+        rows.append(f.real.float())
+        rows.append(f.imag.float())
+    return torch.stack(rows, 0)[:n2]
 
 
 # --------------------------------------------------------------------------- #
@@ -297,9 +343,22 @@ class TRNNBase(nn.Module):
                  dr_lam: float = 0.0, dr_init: float | None = None,
                  orth_param: str = "cayley", gain: bool = False,
                  iso_sq: bool = True, iso_R: float = 4.0, out_hidden: int = 0,
-                 out_periodic: int = 0):
+                 out_periodic: int = 0, pick: str = "learned",
+                 in_mode: str = "fft", include_dc: bool = True):
         super().__init__()
         self.H, self.d, self.n2 = H, d, n2
+        # ---- 取点规则（2026-12-10 用户拍板：默认学）----
+        #   "lowpass" 旧行为：固定取前 k 个内部频点
+        #   "learned" 新默认：**起点 f0 + 间隔 Δ 两个可学标量**，取 `f0 + i·Δ`
+        # 依据（`probe/probe_select_v2.py`，10 族 × 5 维 × 512 样本）：
+        #   固定低通 R² = 0.669、每族学一套 R² = 0.787（+11.9 点）、
+        #   上限（每帧单挑）= 0.851 ⇒ 学一套能吃到上限的 90.4%，且不要侧信息。
+        #   「等间隔参数化」≈「自由学」（0.793 vs 0.787）⇒ 用两个参数学就够。
+        if pick not in ("lowpass", "learned"):
+            raise ValueError(f"pick 只能是 lowpass/learned，收到 {pick!r}")
+        if in_mode not in ("linear", "fft"):
+            raise ValueError(f"in_mode 只能是 linear/fft，收到 {in_mode!r}")
+        self.pick, self.in_mode, self.include_dc = pick, in_mode, bool(include_dc)
         self.free_h, self.act_name = free_h, act
         self.dr_lam = float(dr_lam)
         if orth_param not in ("cayley", "expm"):
@@ -325,10 +384,27 @@ class TRNNBase(nn.Module):
         self.k = (H - n2) // 2
         if 2 * self.k + n2 != H:
             raise ValueError(f"2n+2k={n2 + 2 * self.k} != K={H}")
-        if not (1 <= self.k <= H // 2 - 1):
-            raise ValueError(f"k={self.k} 越界（要 ≤ K/2−1：端点不放）")
+        _kmax = H // 2 if include_dc else H // 2 - 1
+        if not (1 <= self.k <= _kmax):
+            raise ValueError(f"k={self.k} 越界（要 ≤ {_kmax}）")
 
-        self.register_buffer("Pm", dft_lowpass(H, self.k, scale=pm_scale))   # (2k, K)
+        self.register_buffer(
+            "Pm", dft_lowpass(H, self.k, scale=pm_scale, include_dc=include_dc))  # (2k, K)
+        # 可学取点：起点 f0 与间隔 Δ。**用小数频点**（`exp(-2πi·b·n/K)` 对实数 b 也成立）
+        # 就不需要 round ⇒ 全可导；再用 QR 把行重新正交化，保住 `Pm Pmᵀ = I`
+        # （这是 `‖W_h‖ = 1`、记忆不衰减的前提）。
+        if pick == "learned":
+            _lo = 0.0 if include_dc else 1.0
+            self.pick_f0 = nn.Parameter(torch.tensor(float(_lo)))
+            self.pick_d = nn.Parameter(torch.tensor(1.0))
+        else:
+            self.pick_f0 = self.pick_d = None
+        # 输入那一路的谱取点矩阵（`in_mode="fft"`）。形状 (n2, d)：
+        #   x_t (d 维) --取 n2/2 个频点--> [Re;Im] (n2 维)
+        if in_mode == "fft":
+            self.register_buffer("Pin", _fft_pick(d, n2, include_dc=include_dc))
+        else:
+            self.register_buffer("Pin", torch.zeros(0), persistent=False)
         self.P = nn.Parameter(random_skew(H, seed=seed))            # Cayley 参数（R 的）
         # D 的对数衰减参数。λ=0 时不建，保持"纯正交"逐位不变。
         # 默认初值 = **几何阶梯**（S4/HiPPO 那一族的做法）：d_i = exp(−λ·i/(K−1))，
@@ -343,6 +419,12 @@ class TRNNBase(nn.Module):
         else:
             self.s = None
         self.Wx = nn.Linear(d, n2 if not free_h else H, bias=False)
+        if in_mode == "fft" and not free_h:
+            # 谱取点：直接把 `Wx.weight` 设成 DFT 取点矩阵并**冻住**
+            # （键名不变 ⇒ 导出格式/旧 checkpoint 都不受影响）
+            with torch.no_grad():
+                self.Wx.weight.copy_(self.Pin)
+            self.Wx.weight.requires_grad_(False)
         self.b = nn.Parameter(torch.zeros(H))
         self.out = Readout(H, C, out_hidden)
         # 记忆环单独成模块（`ring.py`）：换环只改这里，别处不用动。
@@ -415,11 +497,64 @@ class TRNNBase(nn.Module):
         d = torch.exp(-self.dr_lam * torch.sigmoid(self.s))        # (K,) ∈ [e^−λ, 1]
         return d.unsqueeze(1) * R                                  # 第 i 行乘 d_i
 
+    def Pm_t(self) -> torch.Tensor:
+        """当前生效的取点矩阵 `(2k, K)`。`pick="lowpass"` 时就是那个固定 buffer。"""
+        if self.pick == "lowpass":
+            return self.Pm
+        # 缓存：`cos/sin + QR` 每次 forward 重算要 ~3× 时间（实测 78s → 208s）。
+        # 用参数的 `_version` 做键 —— 优化器 in-place 更新会推进它，所以不会读到旧值。
+        key = (self.pick_f0._version, self.pick_d._version,
+               self.pick_f0.device, self.pick_f0.dtype)
+        if getattr(self, "_pm_key", None) == key and getattr(self, "_pm_val", None) is not None:
+            return self._pm_val
+        K, k = self.H, self.k
+        hi = K // 2 - 1.0
+
+        def ste_clamp(x, lo, hh):
+            """值被夹住、**梯度恒过**。
+
+            🔴 不能用裸 `clamp`：`f0` 初值 0.0 正好是下界、`Δ` 初值 1.0 也正好是下界，
+            而 `clamp` 在边界上把梯度**归零** ⇒ 实测两个参数的 grad 精确为 0、
+            而同层 `P` 有 grad 16，看起来像"梯度断了"，其实是初值贴着边界。
+            """
+            return x + (x.clamp(lo, hh) - x).detach()
+
+        f0 = ste_clamp(self.pick_f0, 0.0, hi)
+        d = ste_clamp(self.pick_d, 1.0, max(1.0, hi))
+        bins = ste_clamp(f0 + d * torch.arange(k, dtype=f0.dtype, device=f0.device),
+                         0.0, hi)
+        n = torch.arange(K, dtype=f0.dtype, device=f0.device)
+        # 小数频点的 DFT 行；DC 那一行不乘 √2（没有共轭配对）。
+        # 🔴 **必须用实数 cos/sin，不要走复数 exp**：`torch.exp` 在复数上配
+        #    `.to(complex64)` + `.real/.imag` 这条链，反向会**静默给出全零梯度**
+        #    （实测 f0/Δ 的 grad 精确为 0，而同层的 P 有 grad 16 —— 排查了很久）。
+        #    实数写法没有这个问题。
+        w = (2.0 * math.pi / K) * n                       # (K,)
+        rows = []
+        for j in range(k):
+            b = bins[j]
+            sc = 1.0 if (self.include_dc and j == 0) else math.sqrt(2.0)
+            ang = b * w                                    # (K,)
+            rows.append(torch.cos(ang) * (sc / math.sqrt(K)))
+            rows.append(-torch.sin(ang) * (sc / math.sqrt(K)))
+        P = torch.stack(rows, 0)                     # (2k, K)
+        # 重新正交化，保证 `Pm Pmᵀ = I`（`‖W_h‖ = 1` 的前提）。
+        # ⚠️ 含 DC 时第 1 行（Im c_0）恒为 0 ⇒ 不能把这一行也丢进 QR，
+        #    否则 QR 会给它配一个**任意方向**，等于凭空多出一个投影方向。
+        #    做法：只对非零行做 QR，零行原样放回去。
+        keep = [i for i in range(P.shape[0]) if float(P[i].abs().sum()) > 0]
+        Q, _ = torch.linalg.qr(P[keep].T)            # (K, len(keep))
+        out = P.new_zeros(P.shape)
+        out[keep] = Q.T
+        out = out.contiguous()
+        self._pm_key, self._pm_val = key, out
+        return out
+
     def Wh(self) -> torch.Tensor:
         A = self.A_()
         if self.free_h:
             return A                                               # (K,K)
-        return A[:, : 2 * self.k] @ self.Pm                        # (K,K)
+        return A[:, : 2 * self.k] @ self.Pm_t()                        # (K,K)
 
     @torch.no_grad()
     def spectrum(self) -> dict:
@@ -471,9 +606,10 @@ class TRNN(TRNNBase):
     """原样 TRNN：线性核 + 正交 A + 固定低通。"""
     kind = "trnn"
 
-    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0):
+    def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
+                 **kw):
         super().__init__(d, H, C, n2=n2, free_h=False, act="none", seed=seed,
-                         pm_scale=pm_scale, out_hidden=out_hidden)
+                         pm_scale=pm_scale, out_hidden=out_hidden, **kw)
 
 
 class TRNNTanh(TRNNBase):
@@ -575,7 +711,7 @@ class TRNN_Dual(TRNNBase):
                  z_q: int = 8, z_rank: int = 4, iso_sq=False, iso_R=4.0):
         super().__init__(d, H, C, n2=n2, free_h=False, act="iso", seed=seed,
                          pm_scale=pm_scale, orth_param="expm", iso_sq=iso_sq,
-                         iso_R=iso_R, out_hidden=out_hidden)
+                         iso_R=iso_R, out_hidden=out_hidden, **kw)
         self.z_q, self.z_rank = int(z_q), int(z_rank)
         self.Lz = nn.Parameter(torch.randn(self.z_q, self.z_rank, generator=None) * 0.5
                                / math.sqrt(self.z_rank))
@@ -592,7 +728,7 @@ class TRNN_Dual(TRNNBase):
         h = torch.zeros(B, self.H, device=x.device) if h0 is None else h0
         z = torch.zeros(B, self.z_q, device=x.device)
         A = self.A_()
-        Wh = A[:, : self.k * 2] @ self.Pm
+        Wh = A[:, : self.k * 2] @ self.Pm_t()
         WhT = Wh.T.contiguous()
         w_x = self.Wx.weight.T @ A[:, self.k * 2:].T            # (d,K)
         w_z = self.Vz.weight.T @ A[:, self.k * 2:].T            # (q,K)
@@ -632,11 +768,11 @@ class TRNN_Calc(TRNNBase):
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
                  z_q: int = 16, iso_sq=False, iso_R=4.0, use_phi: bool = False,
-                 bidir: bool = False, ring_mode: str = "trnn"):
+                 bidir: bool = False, ring_mode: str = "trnn", **kw):
         super().__init__(d, H, C, n2=n2, free_h=False,
                          act=("iso" if use_phi else "none"), seed=seed,
                          pm_scale=pm_scale, orth_param="expm", iso_sq=iso_sq,
-                         iso_R=iso_R, out_hidden=out_hidden)
+                         iso_R=iso_R, out_hidden=out_hidden, **kw)
         self.z_q = int(z_q)
         self.bidir = bool(bidir)
         # ---- 记忆环消融开关（2026-12-09）----
@@ -659,7 +795,7 @@ class TRNN_Calc(TRNNBase):
         """`(K,K)` 状态转移矩阵 —— 消融就换这一个东西。"""
         A = self.A_() if A is None else A
         if self.ring_mode == "trnn":
-            return A[:, : self.k * 2] @ self.Pm
+            return A[:, : self.k * 2] @ self.Pm_t()
         if self.ring_mode == "no_rec":
             return torch.zeros_like(A)                  # 无状态反馈
         if self.ring_mode == "free_orth":
@@ -782,10 +918,11 @@ class TRNN_Calc32(TRNN_Calc):
     kind = "trnn_calc32"
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
-                 iso_sq=False, iso_R=4.0, bidir: bool = False, ring_mode: str = "trnn"):
+                 iso_sq=False, iso_R=4.0, bidir: bool = False, ring_mode: str = "trnn",
+                 **kw):
         super().__init__(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden,
                          z_q=32, iso_sq=iso_sq, iso_R=iso_R, bidir=bidir,
-                         ring_mode=ring_mode)
+                         ring_mode=ring_mode, **kw)
 
 
 def _liquid_step(z, tau, cand):
@@ -870,7 +1007,7 @@ class TRNN_CalcGate(TRNN_Calc):
             return self._pass_ref(xs, A)
         if A is None:
             A = self.A_()
-        h = linear_scan(A[:, : self.k * 2] @ self.Pm, xs)      # 记忆环（与父类逐位相同）
+        h = linear_scan(A[:, : self.k * 2] @ self.Pm_t(), xs)      # 记忆环（与父类逐位相同）
         z0 = torch.zeros(xs.shape[0], self.z_q, device=xs.device, dtype=xs.dtype)
         if self.liquid:
             # liquid：每步只读 m ⇒ 预先把 τ 和候选算成两条 (B,T,q)，循环里只剩逐点运算
@@ -894,7 +1031,7 @@ class TRNN_CalcGate(TRNN_Calc):
         z = torch.zeros(B, self.z_q, device=xs.device)
         if A is None:
             A = self.A_()
-        WhT = (A[:, : self.k * 2] @ self.Pm).T.contiguous()
+        WhT = (A[:, : self.k * 2] @ self.Pm_t()).T.contiguous()
         hs = []
         for xt in xs.unbind(1):
             h = self._hid(torch.addmm(xt, h, WhT))       # 记忆环（线性、可逆，一行未改）
@@ -934,7 +1071,7 @@ class TRNN_DualPhase(TRNN_Dual):
         h = torch.zeros(B, self.H, device=x.device) if h0 is None else h0
         z = self.z0.expand(B, self.z_q).contiguous()
         A = self.A_()
-        WhT = (A[:, : self.k * 2] @ self.Pm).T.contiguous()
+        WhT = (A[:, : self.k * 2] @ self.Pm_t()).T.contiguous()
         w_x = self.Wx.weight.T @ A[:, self.k * 2:].T
         w_z = self.Vz.weight.T @ A[:, self.k * 2:].T
         xs = x @ w_x + self.b
@@ -1017,6 +1154,9 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
         return OrthRNN(d, H, C, n2=n2, seed=seed, out_hidden=out_hidden)
     if kind == "trnn":
         return TRNN(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
+    if kind == "trnn_legacy":
+        return TRNN(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden,
+                       **dict(pick="lowpass", in_mode="linear", include_dc=False))
     if kind == "trnn_tanh":
         return TRNNTanh(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_dr":
@@ -1075,6 +1215,10 @@ def build(kind: str, d: int, H: int, C: int, seed: int = 0, n2: int = 8,
         return TRNN_Calc64(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_calc32":
         return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
+    if kind == "trnn_calc32_legacy":
+        return TRNN_Calc32(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
+                           out_hidden=out_hidden,
+                       **dict(pick="lowpass", in_mode="linear", include_dc=False))
     if kind == "trnn_calc_g":
         return TRNN_CalcG(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale, out_hidden=out_hidden)
     if kind == "trnn_dual_phase":
@@ -1094,4 +1238,5 @@ ALL_MODELS = ["rnn", "gru", "lstm", "orth", "trnn", "trnn_tanh",
               "trnn_calc_gate", "trnn_calc_gate_liq", "trnn_calc_gate_bi",
               "trnn_calc_gate_liq_bi",
               "trnn_calc32_abl_norec", "trnn_calc32_abl_freepm",
-              "trnn_calc32_abl_freelin"]
+              "trnn_calc32_abl_freelin",
+              "trnn_legacy", "trnn_calc32_legacy"]

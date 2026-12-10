@@ -96,14 +96,6 @@ def build(rows):
             for m in models_present:
                 rs = models[m]
                 out.append(f"| {NICE[m]} | {cell(rs, 'mse')} | {cell(rs, 'r2')} |")
-        if False:  # cuts 已随 storyboard 专用件移出本仓库
-            out.append("")
-            out.append("| 模型 | AUC | AP | P* | R* |")
-            out.append("|---|---|---|---|---|")
-            for m in models_present:
-                rs = models[m]
-                out.append(f"| {NICE[m]} | {cell(rs, 'auc')} | {cell(rs, 'ap')} | "
-                           f"{cell(rs, 'p')} | {cell(rs, 'r')} |")
     return "\n".join(out)
 
 

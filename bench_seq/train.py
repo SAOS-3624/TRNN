@@ -42,7 +42,6 @@ if str(HERE) not in sys.path:
 
 import tasks as T                                                # noqa: E402
 from models import ALL_MODELS, build                             # noqa: E402
-from sklearn_lite import auc_ap_f1                               # noqa: E402
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -58,7 +57,7 @@ def make_eval(task_name: str, kw: dict, n: int = 256, seed: int = 999):
     if task_name in ("smnist", "pmnist"):
         x, y = ds.test
         return x[:n].unsqueeze(-1), y[:n]
-    return ds.test                                                # cuts：整条素材
+    return ds.test
 
 
 # --------------------------------------------------------------------------- #
@@ -151,23 +150,6 @@ def evaluate(model, task_name, meta, ev, H):
         x, y = x.to(DEV), y.to(DEV)
         out, _ = model(x)
         return {"acc": (out[:, -1].argmax(-1) == y).float().mean().item()}
-    if task_name == "cuts":
-        # holdout 整条素材逐段跑（240 帧一段，段间清状态），报 AUC / AP / 最好 F1
-        probs, labels = [], []
-        for x, y in ev:
-            x = x.to(DEV)
-            outs = []
-            for s in range(0, x.shape[0], 240):
-                seg = x[s: s + 240].unsqueeze(0)
-                o, _ = model(seg)
-                outs.append(o[0, :, 0])
-            p = torch.cat(outs)
-            probs.append(torch.sigmoid(p).cpu().numpy())
-            labels.append(y.numpy())
-        p = np.concatenate(probs)
-        l = np.concatenate(labels)
-        keep = l >= 0
-        return auc_ap_f1(p[keep], l[keep])
     raise ValueError(task_name)
 
 
@@ -228,7 +210,7 @@ def run_one(task_name: str, kind: str, *, H: int = 64, lr: float = 3e-3,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True,
-                    choices=["copy", "adding", "sine", "parity", "echo", "smnist", "pmnist", "cuts"])
+                    choices=["copy", "adding", "sine", "parity", "echo", "smnist", "pmnist"])
     ap.add_argument("--model", default="trnn", choices=ALL_MODELS)
     ap.add_argument("--H", type=int, default=64)
     ap.add_argument("--n2", type=int, default=8)

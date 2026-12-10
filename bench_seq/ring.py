@@ -60,6 +60,32 @@ class RingPlan:
         return {"Wh": self.Wh.tolist(), "Wx": self.W.T.tolist(), "b": self.b.tolist()}
 
 
+def recon_r2(Pm: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """**还原得像不像**：`1 − ‖v−v̂‖² / Var(v)`，`v̂ = Pmᵀ(Pm Pmᵀ)⁺Pm v`（补零逆变换）。
+
+    为什么需要这个而不是「保留了多少能量」（2026-12-09 实测）：
+
+        「3.0 + 0.3·噪声」这种带平均值的数据，跳过 0 号频点时：
+            保留能量 = 0.4%   **R² = −115**（完全没还原）
+        含 0 号频点：
+            保留能量 = 99.4%  **R² = +0.22**
+
+    两者能差一个数量级 —— **能量高不代表像**。能量会被大分量（比如整条数据的平均值）
+    主导，而「像不像」看的是整体方差解释了多少。
+
+    Args:
+        Pm: `(2k, K)` 取点矩阵（`dft_lowpass` 的输出）
+        v:  `(..., K)` 原始数据
+    """
+    G = Pm @ Pm.T
+    # Pm Pmᵀ 不是单位阵（含 DC 时有一个 0 对角元）⇒ 用伪逆
+    Pinv = Pm.T @ torch.linalg.pinv(G)
+    vhat = (v @ Pm.T) @ Pinv.T
+    err = ((v - vhat) ** 2).sum(-1)
+    var = v.var(-1, unbiased=False) * v.shape[-1]
+    return 1.0 - err / var.clamp_min(1e-30)
+
+
 class MemoryRing:
     """记忆环。参数由外部持有（见模块头），这里只有数学。
 
@@ -81,7 +107,8 @@ class MemoryRing:
 
     def plan(self) -> RingPlan:
         A = self._A()
-        Pm, Wx, b = self.owner.Pm, self.owner.Wx, self.owner.b
+        Pm = self.owner.Pm_t() if hasattr(self.owner, "Pm_t") else self.owner.Pm
+        Wx, b = self.owner.Wx, self.owner.b
         if self.free_h:                       # 自由 H：整块 A 都给状态（调试/对照用）
             return RingPlan(A=A, Wh=A, W=Wx.weight.T, b=b, k=self.k)
         Wh = A[:, : 2 * self.k] @ Pm
