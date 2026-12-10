@@ -4,3 +4,4 @@ _ref/
 __pycache__/
 *.pyc
 *.log
+bench_lm/data/

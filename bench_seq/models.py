@@ -879,6 +879,34 @@ class TRNN_Calc(TRNNBase):
         hs = torch.cat([fwd, bwd], -1)
         return self.out(hs), hs
 
+    # ----------------------------------------------------------------------- #
+    # 单步接口：解码时**只喂新 token**，环形与 Z 的状态自己带着走
+    # ----------------------------------------------------------------------- #
+    def init_state(self, B: int = 1, device=None):
+        """`(h, z)` 的零初态。`h` 在环里，`z` 在计算支路里 —— 这两个就是全部"上下文"。"""
+        device = device if device is not None else self.Pm.device
+        return (torch.zeros(B, self.H, device=device),
+                torch.zeros(B, self.z_q, device=device))
+
+    def step(self, x, state=None, A=None):
+        """`x:(B,d)` **原始输入**（还没过 `W_x`）→ `(logits (B,C), (h, z))`。
+
+        与 `forward` 逐位等价（`bench_lm/test_decode.py` 验），但只算一步：
+        解码变成 **O(1)/token**，不用把旧 token 再喂一遍。
+
+        为什么原来做不到：`forward` 收 `h0` 但**没用它**（`_pass` 里从零起跑），
+        所以模型此前是"无状态"的 —— 每个窗口都从零开始跑。
+        """
+        A = self.A_() if A is None else A
+        if state is None:
+            state = self.init_state(x.shape[0], x.device)
+        h, z = state
+        xs = x @ (self.Wx.weight.T @ A[:, self.k * 2:].T) + self.b
+        h = self._hid(torch.addmm(xs, h, self.ring_matrix(A).T.contiguous()))
+        z = torch.tanh(torch.addmm(self.Wsh.bias, z, self.Whz.weight.T.contiguous())
+                       + h @ self.Wsh.weight.T.contiguous())
+        return self.out(torch.cat([h, z], -1)), (h, z)
+
 
 class TRNN_CalcG(TRNN_Calc):
     """同上，但计算支路加一个更新门（最小 GRU）：
@@ -1011,9 +1039,9 @@ class TRNN_CalcGate(TRNN_Calc):
     kind = "trnn_calc_gate"
 
     def __init__(self, d, H, C, *, n2=8, seed=0, pm_scale=math.sqrt(2.0), out_hidden=0,
-                 z_q: int = 32, bidir: bool = False, liquid: bool = False):
+                 z_q: int = 32, bidir: bool = False, liquid: bool = False, **kw):
         super().__init__(d, H, C, n2=n2, seed=seed, pm_scale=pm_scale,
-                         out_hidden=out_hidden, z_q=z_q, bidir=bidir)
+                         out_hidden=out_hidden, z_q=z_q, bidir=bidir, **kw)
         self.liquid = bool(liquid)
         if self.liquid:
             self.Wtau = nn.Linear(H, self.z_q, bias=True)      # 时间常数只读 m_t

@@ -75,7 +75,7 @@ def build(rows):
     by = defaultdict(lambda: defaultdict(list))
     for r in rows:
         task = r.get("task")
-        if task not in METRIC:              # 旧结果里可能有已移走的任务（如 cuts）
+        if task not in METRIC:              # 旧结果里可能有已移走的任务，跳过
             continue
         # 同一个模型名可能对应不同 λ，用 λ 区分
         name = r["model"]
