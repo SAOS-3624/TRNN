@@ -344,7 +344,8 @@ class TRNNBase(nn.Module):
                  orth_param: str = "cayley", gain: bool = False,
                  iso_sq: bool = True, iso_R: float = 4.0, out_hidden: int = 0,
                  out_periodic: int = 0, pick: str = "learned",
-                 in_mode: str = "fft", include_dc: bool = True):
+                 in_mode: str = "fft", include_dc: bool = True,
+                 freeze_in: bool = False):
         super().__init__()
         self.H, self.d, self.n2 = H, d, n2
         # ---- 取点规则（2026-12-10 用户拍板：默认学）----
@@ -427,11 +428,19 @@ class TRNNBase(nn.Module):
             self.s = None
         self.Wx = nn.Linear(d, n2 if not free_h else H, bias=False)
         if in_mode == "fft" and not free_h:
-            # 谱取点：直接把 `Wx.weight` 设成 DFT 取点矩阵并**冻住**
-            # （键名不变 ⇒ 导出格式/旧 checkpoint 都不受影响）
+            # 谱取点：用 DFT 取点矩阵**初始化** `Wx.weight`（键名不变 ⇒ 导出格式/旧 checkpoint 不受影响）。
+            #
+            # ⚠️ 2026-12-10 改：默认**不冻**（`freeze_in=False`）。
+            #   原来这里无条件 `requires_grad_(False)`，等于在 one-hot 符号输入下
+            #   禁止模型学"这个符号是什么"。实测量级（字符级语言模型，3000 步）：
+            #       冻住 3.331 → 可学 2.845（−0.49 BPC），而"用取点做初始化"本身几乎无害。
+            #   机理：`A` 正交 ⇒ 输入块 `A[:, 2k:]` 列正交 ⇒ 65 个符号的 Gram 矩阵被钉死，
+            #   模型只能整体旋转、不能重塑（实测 max|ΔG| = 1.5e-06）。
+            #   信号类输入仍可显式传 `freeze_in=True` 复现旧行为（那时取点是合理先验）。
             with torch.no_grad():
                 self.Wx.weight.copy_(self.Pin)
-            self.Wx.weight.requires_grad_(False)
+            if freeze_in:
+                self.Wx.weight.requires_grad_(False)
         self.b = nn.Parameter(torch.zeros(H))
         self.out = Readout(H, C, out_hidden)
         # 记忆环单独成模块（`ring.py`）：换环只改这里，别处不用动。
