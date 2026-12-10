@@ -913,12 +913,9 @@ class TRNN_Calc(TRNNBase):
         # 两者都只改"怎么算"，不改"算什么"。
         if A is None:
             A = self.A_()
+        # `ring_matrix()` 里已经用 `_clip_norm` 把 ‖W_h‖₂ 压到 1（线性环的安全阀），
+        # 所以这里直接走闭式扫描即可 —— 不再每次 forward 做一次范数 + GPU 同步。
         Wh = self.ring_matrix(A)
-        # 闭式扫描的前提是 ‖Wh‖ ≤ 1（正交 × 行正交低通）。放开正交后 A 可以放大，
-        # 幂会溢出（T=128、‖Wh‖=1.1 ⇒ 1.1^128 ≈ 1e5，数值上直接失真）
-        # ⇒ 一旦超阈值就退回逐步实现（慢，但结果正确）。
-        if float(Wh.norm()) > math.sqrt(max(self.k * 2, 1)) * 1.05:
-            return self._pass_ref(xs, A)
         h = linear_scan(Wh, xs)                                     # (B,T,K)
         pre = h @ self.Wsh.weight.T.contiguous()                   # (B,T,q)，bias 留在 Z 循环里
         z = z_scan(pre, self.Whz.weight.T.contiguous(), self.Wsh.bias)
