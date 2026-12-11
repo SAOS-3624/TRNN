@@ -11,6 +11,21 @@ in_t (N)   --F_N--> 选 S_in --pack--> I_t (2n)    ┐
 m_{t-1}(K) --F_K--> 选 S_m  --pack--> M_{t-1} (2k) ┘
 ```
 
+## 可调项在哪（`bench_seq/models.py`）
+
+**现在能调的东西、每个旋钮的实测结论、以及"哪些不能动"，统一写在
+[`bench_seq/README.md`](bench_seq/README.md)。** 一句话摘要：
+
+| 能调 | 影响力（语言模型实测） |
+|---|---|
+| `n2`（环的输入/往前带比例） | **最大**：8→64 是 −0.211 BPC，最优点 ≈ K/2 |
+| 读出 `out_hidden` | −0.121 |
+| 计算支路 Z（宽度 / 门控 / liquid） | 门控 −0.044；宽度与 n2 联动 |
+| A 的参数化（`orth_param` / `skew_param`） | `skew_param` 等价重构、省 8,256 参数；已移除 `expm_free`/`scaled`（会爆/无收益） |
+| FFT 取点（`pick` / `include_dc`） | `pick=learned` 在 LM 上无差别；`include_dc=True` 白扔一行 |
+
+不能动的三条：环纯线性、`‖W_h‖ ≤ 1`、`A` 必须可逆且环内只允许逐点一一映射。
+
 ## 文件
 
 | 文件 | 作用 |
