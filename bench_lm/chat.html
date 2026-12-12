@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRNN 语言模型 · 盲测小窗</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2b3140;
+    --text:#e6e9ef; --dim:#98a0b3; --accent:#5dcaa5; --accent2:#ef9f27;
+    --good:#4ea36a; --bad:#c1554e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:14px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif}
+  .wrap{max-width:980px;margin:0 auto;padding:22px 18px 60px}
+  h1{font-size:16px;font-weight:500;margin:0 0 4px}
+  .sub{color:var(--dim);font-size:12.5px;margin-bottom:18px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+  textarea{width:100%;min-height:64px;resize:vertical;background:var(--panel2);
+           color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px 12px;
+           font:13.5px/1.6 ui-monospace,"Cascadia Code",Consolas,monospace;outline:none}
+  textarea:focus{border-color:var(--accent)}
+  .row{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:12px}
+  .ctl{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:12.5px}
+  input[type=range]{width:120px;accent-color:var(--accent)}
+  .val{color:var(--text);min-width:34px;text-align:right;font-variant-numeric:tabular-nums}
+  button{background:var(--accent);color:#08211a;border:0;border-radius:8px;
+         padding:9px 16px;font-size:13.5px;font-weight:500;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+  button.ghost:hover{border-color:var(--accent)}
+  .cards{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}
+  @media (max-width:720px){.cards{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+        display:flex;flex-direction:column;min-height:180px}
+  .card header{padding:10px 14px;border-bottom:1px solid var(--line);
+               display:flex;justify-content:space-between;align-items:center}
+  .tag{font-size:12px;color:var(--dim)}
+  .tag b{color:var(--text);font-weight:500}
+  .card .body{padding:12px 14px;font:13px/1.75 ui-monospace,"Cascadia Code",Consolas,monospace;
+              white-space:pre-wrap;word-break:break-word;flex:1;color:#d7dce6}
+  .card .prompt{color:var(--dim)}
+  .votes{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
+  .votes button{flex:1;min-width:120px}
+  .ok{background:var(--good);color:#06140c}
+  .no{background:var(--bad);color:#1a0605}
+  .toast{margin-top:14px;font-size:12.5px;color:var(--accent);min-height:18px}
+  .hint{margin-top:22px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}
+  .hint code{background:var(--panel2);padding:1px 5px;border-radius:4px;color:#c8d0de}
+  .spin{display:inline-block;width:12px;height:12px;border:2px solid var(--dim);
+        border-top-color:transparent;border-radius:50%;animation:s .8s linear infinite;
+        vertical-align:-2px;margin-right:6px}
+  @keyframes s{to{transform:rotate(360deg)}}
+  .reveal{font-size:12px;color:var(--accent2)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>TRNN 语言模型 · 盲测小窗</h1>
+  <div class="sub">
+    同一个开头，<b>A</b> 和 <b>B</b> 各写一段 —— 左右是同语料、同步数、同参数量训练的两套架构。
+    先投票，再揭晓谁是谁。
+  </div>
+
+  <div class="panel">
+    <textarea id="prompt" placeholder="用英文写个开头，比如：It was a dark and ">It was a dark and </textarea>
+    <div class="row">
+      <div class="ctl">长度 <input id="len" type="range" min="60" max="300" step="20" value="140">
+        <span class="val" id="lenv">140</span></div>
+      <div class="ctl">温度 <input id="temp" type="range" min="0.5" max="1.2" step="0.05" value="0.8">
+        <span class="val" id="tempv">0.80</span></div>
+      <button id="go">生成</button>
+      <span class="tag" id="stat"></span>
+    </div>
+  </div>
+
+  <div class="cards">
+    <div class="card">
+      <header><span class="tag">A</span><span class="tag reveal" id="na"></span></header>
+      <div class="body" id="ta"><span class="prompt">（先点生成）</span></div>
+    </div>
+    <div class="card">
+      <header><span class="tag">B</span><span class="tag reveal" id="nb"></span></header>
+      <div class="body" id="tb"><span class="prompt">（先点生成）</span></div>
+    </div>
+  </div>
+
+  <div class="votes">
+    <button class="ok" id="vA" disabled>A 更好</button>
+    <button class="ok" id="vB" disabled>B 更好</button>
+    <button class="ghost" id="vEq" disabled>差不多</button>
+    <button class="no" id="vBad" disabled>都不行</button>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <div class="hint">
+    这是<b>字符级续写</b>模型，不是问答 —— 它只会顺着开头写下去。
+    训练语料 34MB 古腾堡英文小说（词表 91），3000 步。<br>
+    反馈写进 <code>bench_lm/runs/feedback.jsonl</code>，一行一条，可直接统计偏好。
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let cur = null;                 // {prompt, A, B, left, right}
+const flip = () => Math.random() < 0.5;   // 谁放左边随机，避免位置偏倚
+
+$('len').oninput  = e => $('lenv').textContent  = e.target.value;
+$('temp').oninput = e => $('tempv').textContent = (+e.target.value).toFixed(2);
+
+function setBtns(on){
+  for (const id of ['vA','vB','vEq','vBad']) $(id).disabled = !on;
+}
+function clearReveal(){ $('na').textContent=''; $('nb').textContent=''; }
+
+$('go').onclick = async () => {
+  const prompt = $('prompt').value;
+  if (!prompt.trim()) return;
+  $('go').disabled = true;
+  $('stat').innerHTML = '<span class="spin"></span>生成中…';
+  setBtns(false); clearReveal(); $('toast').textContent='';
+  $('ta').innerHTML = '<span class="prompt">…</span>';
+  $('tb').innerHTML = '<span class="prompt">…</span>';
+  try{
+    const r = await fetch('/gen', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({prompt, n:+$('len').value, temp:+$('temp').value})
+    });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    const swapped = flip();
+    const left  = swapped ? 'rnn' : 'trnn';
+    const right = swapped ? 'trnn' : 'rnn';
+    cur = {prompt, A: d.models[left], B: d.models[right], left, right};
+    $('ta').textContent = d.models[left];
+    $('tb').textContent = d.models[right];
+    $('stat').textContent = `${d.ms} ms`;
+    setBtns(true);
+  }catch(e){
+    $('stat').textContent = '出错：' + e.message;
+    $('ta').innerHTML = '<span class="prompt">（失败）</span>';
+    $('tb').innerHTML = '<span class="prompt">（失败）</span>';
+  }finally{ $('go').disabled = false; }
+};
+
+async function vote(v){
+  if(!cur) return;
+  const label = {A:'A 更好', B:'B 更好', eq:'差不多', bad:'都不行'}[v];
+  $('na').textContent = cur.left  === 'trnn' ? '← TRNN' : '← RNN';
+  $('nb').textContent = cur.right === 'trnn' ? 'TRNN →' : 'RNN →';
+  setBtns(false);
+  $('toast').textContent = `已记录：${label}（A=${cur.left}, B=${cur.right}）`;
+  try{
+    await fetch('/feedback', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({...cur, vote:v})});
+  }catch(e){ $('toast').textContent += ' —— 但写文件失败：' + e.message; }
+}
+$('vA').onclick = () => vote('A');
+$('vB').onclick = () => vote('B');
+$('vEq').onclick = () => vote('eq');
+$('vBad').onclick = () => vote('bad');
+</script>
+</body>
+</html>
