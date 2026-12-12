@@ -345,8 +345,7 @@ class TRNNBase(nn.Module):
                  iso_sq: bool = True, iso_R: float = 4.0, out_hidden: int = 0,
                  out_periodic: int = 0, pick: str = "learned",
                  in_mode: str = "fft", include_dc: bool = True,
-                 freeze_in: bool = False, clip_norm: bool = True,
-                 skew_param: bool = False):
+                 freeze_in: bool = False, skew_param: bool = False):
         super().__init__()
         self.H, self.d, self.n2 = H, d, n2
         # ---- 取点规则（2026-12-10 用户拍板：默认学）----
@@ -369,14 +368,10 @@ class TRNNBase(nn.Module):
             in_mode = "linear"
         self.pick, self.in_mode, self.include_dc = pick, in_mode, bool(include_dc)
         self.free_h, self.act_name = free_h, act
-        self.clip_norm = bool(clip_norm)
         self.dr_lam = float(dr_lam)
-        # "expm_free"：**只要求可逆**（2026-12-10 用户拍板：A 不必正交）。
-        #   A = expm(P)，P 是一般方阵（不投影成反对称）。expm 对任何 P 都可逆，
-        #   所以"可逆"这条保住；代价是 ‖A‖ 不再恒为 1 ⇒ 可以放大。
-        #   为什么需要它：正交时 `‖Pm A‖_F² = 2k` ⇒ R² + (2n/2k)G² = 1（记忆与输入抢能量，
-        #   见 docs §9.2）。放开正交，两件事才有可能同时变大；RNN 训练后谱范数能到 4.0
-        #   就是靠这个（docs §9.1）。
+        # A 只有两种正交参数化：cayley（到不了本征值 −1）、expm（能）。
+        # 试过"只要求可逆、不强求正交"，两条路都废了（docs §13）：
+        #   expm(一般方阵) 会溢出；e^s·R 限幅后无收益 ⇒ 都不留代码。
         if orth_param not in ("cayley", "expm"):
             raise ValueError(orth_param)
         self.orth_param = orth_param
@@ -890,8 +885,8 @@ class TRNN_Calc(TRNNBase):
         # 两者都只改"怎么算"，不改"算什么"。
         if A is None:
             A = self.A_()
-        # `ring_matrix()` 里已经用 `_clip_norm` 把 ‖W_h‖₂ 压到 1（线性环的安全阀），
-        # 所以这里直接走闭式扫描即可 —— 不再每次 forward 做一次范数 + GPU 同步。
+        # 正交 A × 行正交低通 ⇒‖W_h‖₂ ≤ 1，闭式扫描不会爆，直接走。
+        # （不再每次 forward 做一次范数判断：那是一次多余的 GPU 同步。）
         Wh = self.ring_matrix(A)
         h = linear_scan(Wh, xs)                                     # (B,T,K)
         pre = h @ self.Wsh.weight.T.contiguous()                   # (B,T,q)，bias 留在 Z 循环里
@@ -1026,7 +1021,15 @@ class TRNN_Calc32(TRNN_Calc):
 
 
 def _generic_z_loop(step, pres, z0, params=()):
-    """逐步跑完 Z（eager）。`pres` 是 `(B,T,d)`，`params` 是与时刻无关的权重。"""
+    """逐步跑完 Z（eager）。`pres` 是 `(B,T,d)`，`params` 是与时刻无关的权重。
+
+    ⚠️ 2026-12-13 试过两条加速，都**没留**（交替测 + 结论见 docs §19）：
+      ① 把 `pres` 转成 `(T,B,d)` 连续布局再索引 —— 1.01×，等于没有；
+      ② `torch.compile(mode="reduce-overhead")` —— 表面 2.0×，但本机**没有 Triton**，
+         实际靠 CUDA graph 兜底，而 CUDA graph 在这条路径上训练时会报
+         "backward through the graph a second time"（历史记录）。
+    真要提速只能改 Z 的结构（例如做成可闭式扫描的线性递推），不是微优化。
+    """
     zs = []
     z = z0
     for t in range(pres[0].shape[1]):
@@ -1158,10 +1161,8 @@ class TRNN_CalcGate(TRNN_Calc):
         z = torch.zeros(B, self.z_q, device=xs.device)
         if A is None:
             A = self.A_()
-        # 🔴 必须走 `ring_matrix()`（2026-12-11 修）：原来这里自己算 `A[:, :2k] @ Pm_t()`，
-        #   **绕过了**记忆层放大 / 谱范数安全阀 / 消融开关 —— 只要模型带环内激活
-        #   （act≠none）或关掉快路径，这些开关就全是摆设（实测门控档开了 mem_gain，
-        #   训练 3000 步后 g 仍是 1.0000，前向改 g 完全不变）。
+        # 🔴 必须走 `ring_matrix()`：原来这里自己算 `A[:, :2k] @ Pm_t()`，绕过了
+        #   消融开关（ring_mode 等）。踩过：门控档的开关值是死的，改了一点反应都没有。
         WhT = self.ring_matrix(A).T.contiguous()
         hs = []
         for xt in xs.unbind(1):

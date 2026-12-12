@@ -238,8 +238,6 @@ def make_model(spec: str, V: int, args):
             kw[k.strip()] = int(v) if v.strip().lstrip("-").isdigit() else v.strip()
     post = {k: kw.pop(k) for k in ("freeze", "wxinit") if k in kw}
 
-    if name == "trnn_calc32_free":                        # 别名 ⇒ 补上参数化
-        kw.setdefault("orth_param", "expm_free")
     if kw:
         if name not in _CALC_CLS:                          # 🔴 别静默丢参数（踩过：use_phi 被吞）
             raise SystemExit(f"{name} 不接受参数 {list(kw)}；请在 _CALC_CLS 里登记它")

@@ -37,10 +37,7 @@ from models import TRNN_Calc32                                    # noqa: E402
 
 # 环内激活只支持 `none`（纯线性）与 `iso`；2026-12-11 试过的 tanh/atan 有界双射
 # 与 e^s·R 放大档实测不涨分（2.673 vs 2.671，记忆反而从 10 步掉到 4 步）⇒ 已从代码里移除。
-CASES = [
-    ("expm", "none", True, "正交 A + 无激活（纯线性，手稿原样）"),
-    ("expm", "none", True, "同上（重复一次，确认可重复）"),
-]
+CASES = [("expm", "none", "正交 A + 无激活（纯线性，手稿原样）")]
 
 
 def phi_inv(y: torch.Tensor, name: str) -> torch.Tensor:
@@ -49,7 +46,7 @@ def phi_inv(y: torch.Tensor, name: str) -> torch.Tensor:
     raise ValueError(name)
 
 
-def check(orth_param: str, ring_act: str, clip: bool, label: str):
+def check(orth_param: str, ring_act: str, label: str):
     V, K, N2, B, T = 65, 64, 16, 2, 16
     torch.manual_seed(0)
     m = TRNN_Calc32(V, K, V, n2=N2, seed=0, orth_param=orth_param)

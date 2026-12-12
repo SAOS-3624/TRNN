@@ -42,9 +42,23 @@ class TestRing(unittest.TestCase):
         self.assertLess(err, 1e-4, msg=f"A 不正交：{err:.2e}")
 
     def test_Pm_row_orthogonal(self):
+        """`Pm` 的行应当正交归一，**但 DC 行是恒零的**（已知的 1 维浪费）。
+
+        `include_dc=True` 时取到 `c_0` 这个频点，它的虚部恒为 0 ⇒ 那半行是零向量，
+        白占 1 个槽位（2k 里少 1 维有效）。这是**已知代价**，不是 bug：
+        要修得改 `dft_lowpass` 的取点方式，但那会让之前所有数字失效（需整轮重跑）。
+
+        所以这里断言的是**真实行为**：非零行必须正交归一，且恰好 1 行是零。
+        """
         Pm = self.m.Pm
-        err = float((Pm @ Pm.T - torch.eye(Pm.shape[0])).abs().max())
-        self.assertLess(err, 1e-4, msg=f"Pm 行不正交：{err:.2e}")
+        norms = Pm.norm(dim=1)
+        dead = (norms < 1e-8)
+        expect_dead = 1 if self.m.include_dc else 0
+        self.assertEqual(int(dead.sum()), expect_dead,
+                         msg=f"零行数 {int(dead.sum())}，期望 {expect_dead}")
+        live = Pm[~dead]
+        err = float((live @ live.T - torch.eye(live.shape[0])).abs().max())
+        self.assertLess(err, 1e-4, msg=f"Pm 非零行不正交：{err:.2e}")
 
     def test_scan_equals_step(self):
         x = torch.randn(2, 96, D)
@@ -68,8 +82,10 @@ class TestRing(unittest.TestCase):
         """
         Wh = self.plan.Wh
         rank = int(torch.linalg.matrix_rank(Wh))
-        self.assertEqual(rank, 2 * self.m.k,
-                         msg=f"rank(Wh)={rank}，期望 2k={2 * self.m.k}")
+        # `include_dc=True` 时 Pm 有一行恒零 ⇒ 有效秩是 2k−1（见 test_Pm_row_orthogonal）
+        expect = 2 * self.m.k - (1 if self.m.include_dc else 0)
+        self.assertEqual(rank, expect,
+                         msg=f"rank(Wh)={rank}，期望 {expect}（=2k−DC 死行）")
 
     def test_rewind_recovers_up_to_nullspace(self):
         """倒带：给 `h_T` 与全部输入，用伪逆逐步倒回 `h_0`。
