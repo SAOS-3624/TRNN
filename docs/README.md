@@ -55,3 +55,8 @@
 - `bench_seq/bench_speed_calc.py` —— 各档推理开销
 - `bench_lm/train_lm.py` + `plot_runs.py` —— 字符级语言模型（语料在 `bench_lm/data/`，不入库）
 - `bench_lm/test_decode.py` —— `step()` 与 `forward()` 的逐位等价门
+
+## 交接
+
+- `docs/交接-20261213-语言模型线.md` —— **语言模型这条线的当前状态、已验证事实、已判死的路、
+  三个方向（Z 提速 / 环参数分配 / 放大规模）的起点**。接手先看这份。
